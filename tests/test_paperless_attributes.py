@@ -318,7 +318,7 @@ class TestSync:
         assert media_events(events) == [] and paperless.option_calls == []
         assert "attributes_updated" in summary(events)
 
-xw
+
 ORIGIN = LinkAttribute("Origin URL", "https://id.example/{id}?to=origin")
 LOCAL = LinkAttribute("Local URL", "http://box.local/origin/{id}")
 LINKED = SyncPaperlessConfig(sync_tags=("sync",), gramps_id_field_id=12, gramps_url_field_id=14,

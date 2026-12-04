@@ -2,13 +2,15 @@
 
 import asyncio
 import copy
+from dataclasses import replace
 
 import httpx
 import pytest
 
 from bifrost.core.clients.gramps import GrampsClient
 from bifrost.core.clients.paperless import PaperlessClient
-from bifrost.core.config import ConfigError, SyncPaperlessConfig, load_config, parse_attribute_fields
+from bifrost.core.config import (ConfigError, LinkAttribute, SyncPaperlessConfig, load_config,
+                                 parse_attribute_fields)
 from bifrost.modules import sync_paperless
 from bifrost.modules.sync_paperless import attribute_changes, attribute_value, mirror_attributes
 
@@ -315,6 +317,123 @@ class TestSync:
         events = run(paperless, gramps, apply=True, cfg=plain)
         assert media_events(events) == [] and paperless.option_calls == []
         assert "attributes_updated" in summary(events)
+
+xw
+ORIGIN = LinkAttribute("Origin URL", "https://id.example/{id}?to=origin")
+LOCAL = LinkAttribute("Local URL", "http://box.local/origin/{id}")
+LINKED = SyncPaperlessConfig(sync_tags=("sync",), gramps_id_field_id=12, gramps_url_field_id=14,
+                             link_attributes=(ORIGIN, LOCAL))
+KEYS = [("Paperless URL", "http://p/documents/1/details"), ("Paperless ID", "1")]
+
+
+def with_backup(ids_url):
+    return replace(LINKED, link_attributes=(
+        ORIGIN, LinkAttribute("Backup URL", "http://box.local/backup/{id}", ids_url)))
+
+
+class TestLinkAttributes:
+
+    def test_preview_names_the_links_and_writes_nothing(self):
+        gramps = Gramps()
+        events = run(Paperless([synced(gramps, ())]), gramps, apply=False, cfg=LINKED)
+        (ev,) = media_events(events)
+        assert ev.action == "would_update"
+        assert ev.data["cols"] == {"Origin URL": "new", "Local URL": "new"}
+        assert summary(events)["attributes_updated"] == 2
+        assert gramps.updates == 0 and types_of(gramps.media["DOC111"]) == KEYS
+
+    def test_apply_writes_them_and_a_rerun_is_in_sync(self):
+        gramps = Gramps()
+        paperless = Paperless([synced(gramps, ())])
+        run(paperless, gramps, apply=True, cfg=LINKED)
+        assert types_of(gramps.media["DOC111"]) == [
+            *KEYS, ("Origin URL", "https://id.example/DOC111?to=origin"),
+            ("Local URL", "http://box.local/origin/DOC111")]
+        again = run(paperless, gramps, apply=True, cfg=LINKED)
+        assert media_events(again) == [] and gramps.updates == 1
+
+    def test_an_older_address_is_replaced_where_it_stood(self):
+        gramps = Gramps()
+        doc = synced(gramps, (), extra_attrs=[_attr("Local URL", "http://box.local:8010/documents/1/details"),
+                                              _attr("Grund slideshow number", "4")])
+        events = run(Paperless([doc]), gramps, apply=True, cfg=LINKED)
+        (ev,) = media_events(events)
+        assert ev.data["cols"] == {"Origin URL": "new", "Local URL": "changed"}
+        assert types_of(gramps.media["DOC111"]) == [
+            *KEYS, ("Local URL", "http://box.local/origin/DOC111"), ("Grund slideshow number", "4"),
+            ("Origin URL", "https://id.example/DOC111?to=origin")]
+
+    def test_they_are_written_along_with_the_mirrored_fields(self):
+        gramps = Gramps()
+        events = run(Paperless([synced(gramps, FILLED)]), gramps, apply=True,
+                     cfg=replace(CFG, link_attributes=(ORIGIN,)))
+        (ev,) = media_events(events)
+        assert ev.data["cols"] == {"Record URL": "new", "Record URL access": "new", "Date meaning": "new",
+                                   "Origin URL": "new"}
+        assert types_of(gramps.media["DOC111"])[-1] == ("Origin URL", "https://id.example/DOC111?to=origin")
+        assert gramps.updates == 1
+
+    def test_a_document_created_this_run_gets_its_links(self):
+        gramps = Gramps()
+        doc = {"id": 3, "title": "New", "tags": [1], "custom_fields": [{"field": 12, "value": "PPRK22"}]}
+        events = run(Paperless([doc]), gramps, apply=True, cfg=LINKED)
+        created = next(e for e in events if e.action == "created")
+        assert created.data["cols"] == {"Origin URL": "new", "Local URL": "new"}
+        assert types_of(gramps.media["PPRK22"])[2:] == [
+            ("Origin URL", "https://id.example/PPRK22?to=origin"),
+            ("Local URL", "http://box.local/origin/PPRK22")]
+        assert media_events(run(Paperless([doc]), gramps, apply=False, cfg=LINKED)) == []
+
+    def test_a_media_adopted_this_run_gets_its_links(self):
+        gramps = Gramps()
+        gramps.media["HAND22"] = {"gramps_id": "HAND22", "handle": "h4", "desc": "Typed by hand",
+                                  "path": "paperless/0000004.pdf", "mime": "application/pdf",
+                                  "checksum": "md5-h4", "attribute_list": []}
+        doc = {"id": 4, "title": "Typed by hand", "tags": [1], "custom_fields": [{"field": 12, "value": "HAND22"}]}
+        run(Paperless([doc]), gramps, apply=True, cfg=LINKED)
+        assert types_of(gramps.media["HAND22"]) == [
+            ("Paperless URL", "/documents/4/details"), ("Paperless ID", "4"),
+            ("Origin URL", "https://id.example/HAND22?to=origin"),
+            ("Local URL", "http://box.local/origin/HAND22")]
+
+    def test_a_listed_link_goes_only_to_the_listed_ids_and_the_list_is_read_once(self, web):
+        web.pages["/backup/"] = (200, "DOC111\nELSE22\n")
+        gramps = Gramps()
+        other = {"id": 2, "title": "Other", "tags": [1], "custom_fields": [{"field": 12, "value": "OTHER2"}]}
+        gramps.media["OTHER2"] = {"gramps_id": "OTHER2", "handle": "h2", "desc": "Other",
+                                  "path": "paperless/0000002.pdf", "mime": "application/pdf",
+                                  "checksum": "md5-h2", "attribute_list": [_attr("Paperless ID", "2")]}
+        run(Paperless([synced(gramps, ()), other]), gramps, apply=True, cfg=with_backup(web.url + "/backup/"))
+        assert types_of(gramps.media["DOC111"]) == [
+            *KEYS, ("Origin URL", "https://id.example/DOC111?to=origin"),
+            ("Backup URL", "http://box.local/backup/DOC111")]
+        assert types_of(gramps.media["OTHER2"]) == [
+            ("Paperless ID", "2"), ("Origin URL", "https://id.example/OTHER2?to=origin")]
+        assert web.hits == ["/backup/"]
+
+    def test_a_list_that_cannot_be_read_is_reported_and_its_link_left_alone(self, web):
+        web.pages["/backup/"] = (503, "")
+        gramps = Gramps()
+        doc = synced(gramps, (), extra_attrs=[_attr("Backup URL", "http://box.local/backup/DOC111")])
+        events = run(Paperless([doc]), gramps, apply=True, cfg=with_backup(web.url + "/backup/"))
+        errors = [e for e in events if e.kind == "error"]
+        assert len(errors) == 1 and "Backup URL" in errors[0].detail
+        (ev,) = media_events(events)
+        assert ev.data["cols"] == {"Origin URL": "new"}
+        assert ("Backup URL", "http://box.local/backup/DOC111") in types_of(gramps.media["DOC111"])
+
+    def test_a_link_whose_id_is_no_longer_listed_is_not_removed(self, web):
+        web.pages["/backup/"] = (200, "ELSE22\n")
+        gramps = Gramps()
+        doc = synced(gramps, (), extra_attrs=[_attr("Origin URL", "https://id.example/DOC111?to=origin"),
+                                              _attr("Backup URL", "http://box.local/backup/DOC111")])
+        events = run(Paperless([doc]), gramps, apply=True, cfg=with_backup(web.url + "/backup/"))
+        assert media_events(events) == [] and gramps.updates == 0
+        assert ("Backup URL", "http://box.local/backup/DOC111") in types_of(gramps.media["DOC111"])
+
+    def test_a_run_without_documents_reads_no_list(self, web):
+        run(Paperless([]), Gramps(), apply=True, cfg=with_backup(web.url + "/backup/"))
+        assert web.hits == []
 
 
 class TestFieldOptions:

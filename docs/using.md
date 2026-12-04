@@ -59,10 +59,22 @@ By default, every media object Bifrost adds gets a six-character code as its Gra
 
 To sync a deleted item again, tag it again in Paperless or add it again from Immich. It will get a new code.
 
+## Link attributes
+
+If you keep addresses that are built from a media object's Gramps ID, such as a permanent link from your own resolver, Bifrost can keep them on every photo and document it syncs. List them under `link_attributes` in config.yaml, with `{id}` where the ID goes.
+
+```yaml
+link_attributes:
+  "Permanent URL": "https://example.org/id/{id}"
+  "Backup URL":
+    url: "https://example.org/backup/{id}"
+    only_ids_listed_at: "http://example.org/backup/"
+```
+
 ## What Bifrost writes
 
 | In | What |
 | --- | --- |
-| Gramps | Media objects with the attributes `Immich ID`, `Immich URL`, `Paperless ID`, `Paperless URL`, `Source URL`, `Merged Gramps ID` and the mirrored Paperless fields. `Transcription`, `Translation` and `Media Note` notes. Face boxes on people, and an `Immich Person ID` attribute on linked people. Photos in place galleries |
+| Gramps | Media objects with the attributes `Immich ID`, `Immich URL`, `Paperless ID`, `Paperless URL`, `Source URL`, `Merged Gramps ID`, the mirrored Paperless fields and the ones named in `link_attributes`. `Transcription`, `Translation` and `Media Note` notes. Face boxes on people, and an `Immich Person ID` attribute on linked people. Photos in place galleries |
 | Immich | The `ID/<code>` tag, the description, stacks, uploaded versions, a small link record on the photo, and tags, location and faces copied between versions. On Delete, the `Sync/Gramps` and `ID/` tags are removed |
 | Paperless | The Gramps ID and Gramps URL fields, and the content and tags of transcribed documents. On Delete, the two fields are emptied and the sync tags removed |

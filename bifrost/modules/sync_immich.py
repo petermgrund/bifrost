@@ -13,7 +13,8 @@ from ..core.clients.gramps import note_obj as build_note_obj
 from ..core.clients.immich import ImmichError
 from ..core.config import SyncImmichConfig
 from ..core.events import SyncEvent, progress
-from . import codes
+from . import codes, links
+from .sync_paperless import attribute_changes, mirror_attributes
 
 METADATA_KEY = "bifrost"
 # Immich rewrites an asset's tags from its sidecar when tag changes arrive back to back
@@ -436,7 +437,8 @@ async def sync_one_asset(
             "private": False,
             "change": int(datetime.now(timezone.utc).timestamp()),
             "attribute_list": [_attr("Immich ID", asset_id)]
-            + ([_attr("Immich URL", f"{cfg.public_url}/photos/{asset_id}")] if cfg.public_url else []),
+            + ([_attr("Immich URL", f"{cfg.public_url}/photos/{asset_id}")] if cfg.public_url else [])
+            + [_attr(name, url) for name, url in links.wanted(cfg.link_attributes, gid).items()],
         }
 
         try:
@@ -518,7 +520,7 @@ _DETAIL_BATCH = 40
 
 def new_counts() -> dict:
     return {"created": 0, "descriptions_updated": 0,
-            "versions_updated": 0, "links_updated": 0,
+            "versions_updated": 0, "links_updated": 0, "attributes_updated": 0,
             "id_tags_written": 0, "notes_synced": 0, "released": 0, "skipped": 0, "errors": 0}
 
 
@@ -773,6 +775,7 @@ async def update_synced(
     selected: set[str] | None,
     counts: dict,
     description: bool = True,
+    listed_ids: dict[str, set[str]] | None = None,
 ) -> AsyncIterator[SyncEvent]:
     asset_id = asset["id"]
     if media is None:
@@ -802,11 +805,13 @@ async def update_synced(
                         title=wanted_title(asset),
                         detail=str(exc)[:200])
         return
+    wanted_links = links.wanted(cfg.link_attributes, gid, listed_ids)
+    link_cols = attribute_changes(media, wanted_links)
     tag_cols = id_tag_plan(asset, gid, cfg)
     wanted = wanted_description(media)
     current = ((asset.get("exifInfo") or {}).get("description") or "").strip()
     desc_cols = {"description": f"{current!r} → {wanted!r}"} if description and wanted != current else {}
-    pending = {**cols, **tag_cols, **desc_cols}
+    pending = {**cols, **link_cols, **tag_cols, **desc_cols}
 
     if not pending:
         counts["skipped"] += 1
@@ -819,7 +824,7 @@ async def update_synced(
 
     if selected is not None and f"media:{asset_id}" not in selected:
         return
-    landed = dict(cols)
+    landed = {**cols, **link_cols}
     if "checksum" in cols and "file" not in cols:
         try:
             media["checksum"] = await gramps.media_md5(media["handle"])
@@ -837,6 +842,7 @@ async def update_synced(
             _set_attr(media, "Immich ID", asset_id)
             if cfg.public_url:
                 _set_attr(media, "Immich URL", f"{cfg.public_url}/photos/{asset_id}")
+        mirror_attributes(media, wanted_links)
         try:
             await gramps.update_media(media["handle"], media)
         except Exception as exc:
@@ -845,6 +851,7 @@ async def update_synced(
                             source_id=asset_id, gramps_id=gid,
                             title=media.get("desc"), detail=str(exc)[:200])
             return
+        counts["attributes_updated"] += len(link_cols)
         if "file" in cols:
             counts["versions_updated"] += 1
             try:
@@ -932,6 +939,11 @@ async def sync_assets(
                 tagged.append(a)
 
     registered = await registered_map(gramps)
+    listed_ids: dict[str, set[str]] = {}
+    if cfg.link_attributes and registered:
+        listed_ids, problems = await links.read_lists(cfg.link_attributes)
+        for problem in problems:
+            yield SyncEvent(kind="error", detail=problem)
     minted_ids = set(registered)
     update_targets = [(gid, primary_of.get(aid) or aid) for aid, gid in registered.items()]
     update_ids = {aid for _, aid in update_targets}
@@ -1079,7 +1091,7 @@ async def sync_assets(
                             detail="asset is in the Immich trash")
             continue
         async for ev in update_synced(gramps, accounts, cfg, gid, asset, None,
-                                      apply, selected, counts):
+                                      apply, selected, counts, listed_ids=listed_ids):
             yield ev
 
     if total:

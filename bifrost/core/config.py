@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Iterable
 
 import yaml
 
@@ -38,6 +39,14 @@ class ImmichConfig:
 
 
 @dataclass(frozen=True)
+class LinkAttribute:
+    name: str
+    url: str
+    # when set only the IDs listed at this address get the attribute
+    ids_url: str = ""
+
+
+@dataclass(frozen=True)
 class SyncImmichConfig:
     sync_tag: str = "Sync/Gramps"
     public_url: str = ""
@@ -47,6 +56,7 @@ class SyncImmichConfig:
     id_tag_prefix: str = "ID"
     gramps_public_url: str = ""
     codes: bool = True
+    link_attributes: tuple[LinkAttribute, ...] = ()
 
 
 TRANSLATION_MARKER = "======== ENGLISH TRANSLATION ========"
@@ -67,6 +77,7 @@ class SyncPaperlessConfig:
     # the line in a document's content after which its translation starts
     translation_marker: str = TRANSLATION_MARKER
     codes: bool = True
+    link_attributes: tuple[LinkAttribute, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -90,6 +101,9 @@ class Config:
 
 
 SYNC_ATTRIBUTES = frozenset({"Paperless ID", "Paperless URL"})
+# every attribute Bifrost writes of its own accord
+OWN_ATTRIBUTES = SYNC_ATTRIBUTES | {"Immich ID", "Immich URL", "Source URL", "Merged Gramps ID"}
+LINK_ID = "{id}"
 
 
 def id_or_name(value) -> int | str | None:
@@ -126,6 +140,37 @@ def parse_attribute_fields(block: dict) -> tuple[tuple[int | str, str], ...]:
         if any(_same(f, fid) or n == text for f, n in out):
             raise ConfigError(f"paperless.attribute_fields: field {fid} or {text!r} is listed twice")
         out.append((fid, text))
+    return tuple(out)
+
+
+def parse_link_attributes(raw, mirrored: Iterable[str] = ()) -> tuple[LinkAttribute, ...]:
+    if raw is None or raw == {}:
+        return ()
+    if not isinstance(raw, dict):
+        raise ConfigError("link_attributes must map attribute names to addresses")
+    taken = OWN_ATTRIBUTES | set(mirrored)
+    out: list[LinkAttribute] = []
+    for key, value in raw.items():
+        name = " ".join(str(key if key is not None else "").split())
+        if not name:
+            raise ConfigError("link_attributes: an attribute has no name")
+        if name in taken:
+            raise ConfigError(f"link_attributes: {name!r} is already written by Bifrost")
+        if any(link.name == name for link in out):
+            raise ConfigError(f"link_attributes: {name!r} is listed twice")
+        url, ids_url = value, None
+        if isinstance(value, dict):
+            unknown = sorted(str(k) for k in set(value) - {"url", "only_ids_listed_at"})
+            if unknown:
+                raise ConfigError(f"link_attributes: {name!r} has unknown keys: {', '.join(unknown)}")
+            url, ids_url = value.get("url"), value.get("only_ids_listed_at")
+        if not isinstance(url, str) or LINK_ID not in url:
+            raise ConfigError(f"link_attributes: {name!r} needs an address with {LINK_ID} in it")
+        if ids_url is None or ids_url == "":
+            ids_url = ""
+        elif not isinstance(ids_url, str) or not ids_url.strip().startswith(("http://", "https://")):
+            raise ConfigError(f"link_attributes: {name!r} only_ids_listed_at must be an http(s) address")
+        out.append(LinkAttribute(name=name, url=url.strip(), ids_url=ids_url.strip()))
     return tuple(out)
 
 
@@ -210,6 +255,9 @@ def load_config(path: str | Path | None = None) -> Config:
     pl = _required(raw, "paperless", ["base_url", "api_token"]) if raw.get("paperless") else {}
     codes = raw.get("codes") is not False
     immich, sync_immich = _immich(raw.get("immich") or {}, gramps_public_url, codes)
+    sync_paperless = _paperless(pl, gramps_public_url, codes)
+    links = parse_link_attributes(raw.get("link_attributes"),
+                                  (name for _field, name in sync_paperless.attribute_fields))
     gem = raw.get("gemini") or {}
     return Config(
         gramps=GrampsConfig(base_url=gramps["base_url"], username=gramps["username"],
@@ -217,8 +265,8 @@ def load_config(path: str | Path | None = None) -> Config:
         config_path=cfg_path,
         paperless=PaperlessConfig(base_url=pl.get("base_url") or "", api_token=pl.get("api_token") or ""),
         immich=immich,
-        sync_immich=sync_immich,
-        sync_paperless=_paperless(pl, gramps_public_url, codes),
+        sync_immich=replace(sync_immich, link_attributes=links),
+        sync_paperless=replace(sync_paperless, link_attributes=links),
         gemini=GeminiConfig(
             api_key=gem.get("api_key") or "",
             model=gem.get("model") or "gemini-3-flash-preview",

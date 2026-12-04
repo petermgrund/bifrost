@@ -1,10 +1,11 @@
 import asyncio
+from dataclasses import replace
 
 import pytest
 
 from bifrost.core.clients.gramps import GrampsClient, GrampsError
 from bifrost.core.clients.immich import ImmichError
-from bifrost.core.config import SyncImmichConfig
+from bifrost.core.config import LinkAttribute, SyncImmichConfig
 from bifrost.modules import sync_immich
 from bifrost.modules.sync_immich import PERSON_ATTR, SyncError, translate_path
 
@@ -1469,3 +1470,119 @@ class TestDeletedInGramps:
     def test_a_photo_never_synced_is_still_created(self):
         im = FakeImmich(assets={"a1": asset("a1")}, tagged={"a1"})
         assert [e.action for e in run_scan(im, FakeGramps()) if e.kind == "item"] == ["would_create"]
+
+
+# ---- link attributes: addresses built from the media's Gramps ID
+
+ORIGIN = LinkAttribute("Origin URL", "https://id.example/{id}?to=origin")
+LOCAL = LinkAttribute("Local URL", "http://box.local/origin/{id}")
+LINK_CFG = replace(CFG, link_attributes=(ORIGIN, LOCAL))
+
+
+def with_backup(ids_url):
+    return replace(CFG, link_attributes=(
+        ORIGIN, LinkAttribute("Backup URL", "http://box.local/backup/{id}", ids_url)))
+
+
+def in_step(*extra_attrs):
+    """Media BBBBBB synced from asset a1, with nothing for a sync to do"""
+    mint("BBBBBB", "a1")
+    im = FakeImmich(assets={"a1": titled(asset("a1", "img.jpg"))}, tagged=set())
+    gr = FakeGramps({"BBBBBB": {"gramps_id": "BBBBBB", "handle": "h1", "desc": "t", "path": "immich/img.jpg",
+                                "attribute_list": [{"type": "Immich ID", "value": "a1"}, *extra_attrs]}})
+    return im, gr
+
+
+def attrs_of(media):
+    return [(a["type"], a["value"]) for a in media["attribute_list"]]
+
+
+class TestLinkAttributes:
+
+    def test_preview_names_the_links_and_writes_nothing(self):
+        im, gr = in_step()
+        events = run_scan(im, gr, cfg=LINK_CFG)
+        assert [u.data["cols"] for u in actions(events, "would_update")] == [
+            {"Origin URL": "new", "Local URL": "new"}]
+        assert gr.updated == [] and attrs_of(gr.media["BBBBBB"]) == [("Immich ID", "a1")]
+
+    def test_apply_writes_them_and_a_rerun_is_in_sync(self):
+        im, gr = in_step()
+        events = run_scan(im, gr, apply=True, cfg=LINK_CFG)
+        assert attrs_of(gr.media["BBBBBB"]) == [
+            ("Immich ID", "a1"), ("Origin URL", "https://id.example/BBBBBB?to=origin"),
+            ("Local URL", "http://box.local/origin/BBBBBB")]
+        assert [u.data["cols"] for u in actions(events, "updated")] == [
+            {"Origin URL": "new", "Local URL": "new"}]
+        assert summary_of(events).data["attributes_updated"] == 2
+        again = run_scan(im, gr, apply=True, cfg=LINK_CFG)
+        assert actions(again, "updated") == [] and len(gr.updated) == 1
+        assert summary_of(again).data["attributes_updated"] == 0
+
+    def test_an_older_address_is_replaced_where_it_stood(self):
+        im, gr = in_step({"type": "Local URL", "value": "http://old.local/photo"},
+                         {"type": "Grund slideshow number", "value": "36"})
+        events = run_scan(im, gr, apply=True, cfg=LINK_CFG)
+        assert [u.data["cols"] for u in actions(events, "updated")] == [
+            {"Origin URL": "new", "Local URL": "changed"}]
+        assert attrs_of(gr.media["BBBBBB"]) == [
+            ("Immich ID", "a1"), ("Local URL", "http://box.local/origin/BBBBBB"),
+            ("Grund slideshow number", "36"), ("Origin URL", "https://id.example/BBBBBB?to=origin")]
+
+    def test_a_photo_created_this_run_gets_its_links(self):
+        im = FakeImmich(assets={"a1": asset("a1")}, tagged={"a1"})
+        gr = FakeGramps()
+        run_scan(im, gr, apply=True, cfg=LINK_CFG)
+        (media,) = gr.created
+        gid = media["gramps_id"]
+        assert attrs_of(media) == [
+            ("Immich ID", "a1"), ("Origin URL", f"https://id.example/{gid}?to=origin"),
+            ("Local URL", f"http://box.local/origin/{gid}")]
+
+    def test_a_listed_link_goes_only_to_the_listed_ids_and_the_list_is_read_once(self, web):
+        web.pages["/backup/"] = (200, "BBBBBB\nELSE22\n")
+        mint("BBBBBB", "a1")
+        mint("CCCCCC", "a2")
+        im = FakeImmich(assets={"a1": titled(asset("a1", "one.jpg")), "a2": titled(asset("a2", "two.jpg"))},
+                        tagged=set())
+        gr = FakeGramps({
+            "BBBBBB": {"gramps_id": "BBBBBB", "handle": "h1", "desc": "t", "path": "immich/one.jpg",
+                       "attribute_list": [{"type": "Immich ID", "value": "a1"}]},
+            "CCCCCC": {"gramps_id": "CCCCCC", "handle": "h2", "desc": "t", "path": "immich/two.jpg",
+                       "attribute_list": [{"type": "Immich ID", "value": "a2"}]}})
+        run_scan(im, gr, apply=True, cfg=with_backup(web.url + "/backup/"))
+        assert attrs_of(gr.media["BBBBBB"]) == [
+            ("Immich ID", "a1"), ("Origin URL", "https://id.example/BBBBBB?to=origin"),
+            ("Backup URL", "http://box.local/backup/BBBBBB")]
+        assert attrs_of(gr.media["CCCCCC"]) == [
+            ("Immich ID", "a2"), ("Origin URL", "https://id.example/CCCCCC?to=origin")]
+        assert web.hits == ["/backup/"]
+
+    def test_a_list_that_cannot_be_read_is_reported_and_its_link_left_alone(self, web):
+        web.pages["/backup/"] = (503, "")
+        im, gr = in_step({"type": "Backup URL", "value": "http://box.local/backup/BBBBBB"})
+        events = run_scan(im, gr, apply=True, cfg=with_backup(web.url + "/backup/"))
+        errors = [e for e in events if e.kind == "error"]
+        assert len(errors) == 1 and "Backup URL" in errors[0].detail
+        assert [u.data["cols"] for u in actions(events, "updated")] == [{"Origin URL": "new"}]
+        assert ("Backup URL", "http://box.local/backup/BBBBBB") in attrs_of(gr.media["BBBBBB"])
+
+    def test_a_link_whose_id_is_no_longer_listed_is_not_removed(self, web):
+        web.pages["/backup/"] = (200, "ELSE22\n")
+        im, gr = in_step({"type": "Origin URL", "value": "https://id.example/BBBBBB?to=origin"},
+                         {"type": "Backup URL", "value": "http://box.local/backup/BBBBBB"})
+        events = run_scan(im, gr, apply=True, cfg=with_backup(web.url + "/backup/"))
+        assert gr.updated == [] and summary_of(events).data["skipped"] == 1
+        assert ("Backup URL", "http://box.local/backup/BBBBBB") in attrs_of(gr.media["BBBBBB"])
+
+    def test_one_photo_synced_on_its_own_gets_the_plain_links_and_reads_no_list(self, web):
+        im = FakeImmich(assets={"a1": asset("a1")})
+        gr = FakeGramps()
+
+        async def go():
+            return [e async for e in sync_immich.sync_one_asset(
+                gr, [im], with_backup(web.url + "/backup/"), "a1", gramps_id="TYPED2")]
+        asyncio.run(go())
+        assert attrs_of(gr.media["TYPED2"]) == [
+            ("Immich ID", "a1"), ("Origin URL", "https://id.example/TYPED2?to=origin")]
+        assert web.hits == []

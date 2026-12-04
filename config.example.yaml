@@ -1,6 +1,12 @@
 # Gramps Web is required. Delete the sections of anything you do not use.
 
-codes: true                              # false gives new media Gramps' own IDs (O0001)
+codes: true                              # false will give new media Gramps' own IDs (O0001)
+
+link_attributes: {}                      # optional
+#  "Permanent URL": "https://example.org/id/{id}"        
+#  "Backup URL":                                         
+#    url: "https://example.org/backup/{id}"
+#    only_ids_listed_at: "http://example.org/backup/"
 
 gramps:
   base_url: "http://gramps:5000/api"

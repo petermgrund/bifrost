@@ -93,6 +93,44 @@ def test_gramps_public_url_reaches_both_syncs(tmp_path):
     assert cfg.sync_paperless.gramps_public_url == cfg.sync_immich.gramps_public_url == "https://g.example"
 
 
+def test_local_urls_default_off(tmp_path):
+    cfg = _load(tmp_path, "")
+    sp = cfg.sync_paperless
+    assert cfg.gramps.local_url == sp.local_url == sp.gramps_local_url == ""
+    assert sp.local_url_field_id is None
+
+
+def test_gramps_local_url_reaches_the_paperless_sync(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text('gramps: {base_url: "http://g/api", username: u, password: p, local_url: " http://xyz.local:81/ "}\n'
+                    'paperless: {base_url: "http://p", api_token: t}\n')
+    cfg = load_config(path)
+    assert cfg.gramps.local_url == cfg.sync_paperless.gramps_local_url == "http://xyz.local:81"
+    assert cfg.sync_paperless.local_url == "" and cfg.gramps.public_url == ""
+
+
+def test_paperless_local_url_and_its_field(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(GRAMPS + """\
+paperless:
+  base_url: "http://p"
+  api_token: t
+  local_url: "http://xyz.local:8010/"
+  local_url_field: 32
+""")
+    sp = load_config(path).sync_paperless
+    assert (sp.local_url, sp.local_url_field_id) == ("http://xyz.local:8010", 32)
+    assert sp.public_url == "" and sp.gramps_local_url == ""
+
+
+@pytest.mark.parametrize("raw, wanted", [('"32"', 32), ("Local URL", "Local URL"), ("'  Local   URL '", "Local URL"),
+                                         ('""', None)])
+def test_local_url_field_by_name_or_id(tmp_path, raw, wanted):
+    path = tmp_path / "config.yaml"
+    path.write_text(GRAMPS + f'paperless: {{base_url: "http://p", api_token: t, local_url_field: {raw}}}\n')
+    assert load_config(path).sync_paperless.local_url_field_id == wanted
+
+
 def test_fields_and_tags_by_name_or_id(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text(GRAMPS + """\

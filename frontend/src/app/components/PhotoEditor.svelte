@@ -102,6 +102,7 @@
     if (changed.length) parts.push(changed.join(', '));
     if (s.note) parts.push(`note ${s.note}`);
     if (s.place) parts.push(`place ${s.place}`);
+    if (s.immich_date) parts.push(`Immich date ${s.immich_date}`);
     for (const e of r.events || []) {
       if (e.action === 'failed') parts.push(e.detail);
       else if (e.entity === 'face' && e.action === 'created') parts.push(`face ${e.title}`);

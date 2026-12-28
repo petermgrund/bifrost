@@ -9,6 +9,7 @@ from bifrost.modules import links
 
 BASE = 'gramps: {base_url: "http://g/api", username: u, password: p}\n'
 PAPERLESS = 'paperless:\n  base_url: "http://p"\n  api_token: t\n  attribute_fields: {11: "Record URL"}\n'
+LOCAL_PAPERLESS = PAPERLESS + '  local_url: "http://box.local:8010"\n'
 
 
 def _load(tmp_path, block):
@@ -51,6 +52,8 @@ link_attributes:
         'link_attributes: {"Immich URL": "https://id.example/{id}"}\n',
         'link_attributes: {"Source URL": "https://id.example/{id}"}\n',
         'link_attributes: {"Merged Gramps ID": "https://id.example/{id}"}\n',
+        'link_attributes: {"Object ID": "https://id.example/{id}"}\n',
+        LOCAL_PAPERLESS + 'link_attributes: {"Local URL": "http://box.local/origin/{id}"}\n',
         PAPERLESS + 'link_attributes: {"Record URL": "https://id.example/{id}"}\n',       # a mirrored field
         'link_attributes: {"Backup URL": {only_ids_listed_at: "http://r/backup/"}}\n',    # no address
         'link_attributes: {"Backup URL": {url: "http://b/{id}", only_ids_listed_at: "ftp://r/list"}}\n',
@@ -64,6 +67,10 @@ link_attributes:
     def test_a_mirrored_field_of_another_name_is_no_conflict(self, tmp_path):
         cfg = _load(tmp_path, PAPERLESS + 'link_attributes: {"Origin URL": "https://id.example/{id}"}\n')
         assert [link.name for link in cfg.sync_paperless.link_attributes] == ["Origin URL"]
+
+    def test_local_url_is_free_until_paperless_has_a_local_url(self, tmp_path):
+        cfg = _load(tmp_path, PAPERLESS + 'link_attributes: {"Local URL": "http://box.local/origin/{id}"}\n')
+        assert [link.name for link in cfg.sync_immich.link_attributes] == ["Local URL"]
 
 
 # ---- the values

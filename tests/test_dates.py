@@ -183,3 +183,20 @@ class TestDateFromGramps:
         assert dates.date_from_gramps(None) == (None, None)
         assert dates.date_from_gramps({}) == (None, None)
         assert dates.date_from_gramps(EMPTY_DATE) == (None, None)
+
+
+class TestAnchorDay:
+    @pytest.mark.parametrize("d,expected", [
+        (gdate(3, 5, 1940), "1940-05-03"),
+        (gdate(0, 5, 1940), "1940-05-01"),
+        (gdate(0, 0, 1940, modifier=3), "1940-01-01"),
+        (gdate(0, 0, 1940, modifier=1, quality=1), "1940-01-01"),
+        (range_date(1940, 1949), "1940-01-01"),
+        (gdate(0, 0, 0, modifier=6, text="around the war"), None),
+        (gdate(31, 2, 1940), None),
+        (gdate(3, 5, 1940, calendar=1), None),
+        (EMPTY_DATE, None),
+        (None, None),
+    ])
+    def test_anchor_day(self, d, expected):
+        assert dates.anchor_day(d) == expected

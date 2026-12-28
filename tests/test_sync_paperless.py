@@ -101,6 +101,8 @@ DOC_TAG, IMG_TAG, TX_TAG, OCR_TAG = 1, 2, 43, 5
 CFG = SyncPaperlessConfig(sync_tags=("doc", "img"), gramps_id_field_id=12, gramps_url_field_id=14,
                           transcription_tag_id=TX_TAG, public_url="http://p",
                           gramps_public_url="http://g")
+LOCAL_CFG = replace(CFG, local_url="http://gda.local:8010", gramps_local_url="http://gda.local:81",
+                    local_url_field_id=32)
 
 
 class Paperless:
@@ -113,6 +115,7 @@ class Paperless:
         self.fields = {}
         self.content = {}
         self.tags = {}
+        self.patches = []
 
     async def resolve_tag_id(self, name):
         return {"doc": DOC_TAG, "img": IMG_TAG, "Gemini OCR": OCR_TAG}.get(name)
@@ -137,6 +140,7 @@ class Paperless:
         return self.metadata.get(doc_id) or {"media_filename": f"{doc_id:07d}.pdf", "original_checksum": "c"}
 
     async def patch_custom_fields(self, doc_id, cfs):
+        self.patches.append((doc_id, cfs))
         self.fields[doc_id] = cfs
         for d in self.docs:
             if d["id"] == doc_id:
@@ -217,11 +221,11 @@ class Gramps:
         return {}
 
 
-def synced(gramps, doc_id=1, gid="DOC111", title="Letter", tags=(DOC_TAG,), content=None, notes=()):
-    """A document already in Gramps, with the notes it has"""
+def synced(gramps, doc_id=1, gid="DOC111", title="Letter", tags=(DOC_TAG,), content=None, notes=(), local=False):
+    """A document already in Gramps, with the notes it has; local adds the Local URLs LOCAL_CFG wants"""
     media = {"gramps_id": gid, "handle": f"h-{gid}", "desc": title, "path": f"paperless/{doc_id:07d}.pdf",
              "mime": "application/pdf", "checksum": f"md5-h-{gid}", "note_list": [],
-             "attribute_list": [{"type": "Paperless ID", "value": str(doc_id)}]}
+             "attribute_list": [{"type": "Paperless ID", "value": str(doc_id)}, {"type": "Object ID", "value": gid}]}
     for handle, kind, text in notes:
         gramps.notes[handle] = {"handle": handle, "gramps_id": f"N{len(gramps.notes) + 1:04d}", "type": kind,
                                 "text": {"string": text}}
@@ -229,6 +233,10 @@ def synced(gramps, doc_id=1, gid="DOC111", title="Letter", tags=(DOC_TAG,), cont
     gramps.media[gid] = media
     doc = {"id": doc_id, "title": title, "tags": list(tags),
            "custom_fields": [{"field": 12, "value": gid}, {"field": 14, "value": f"http://g/media/{gid}"}]}
+    if local:
+        media["attribute_list"].append(
+            {"type": "Local URL", "value": f"http://gda.local:8010/documents/{doc_id}/details"})
+        doc["custom_fields"].append({"field": 32, "value": f"http://gda.local:81/media/{gid}"})
     if content is not None:
         doc["content"] = content
     return doc
@@ -266,9 +274,11 @@ class TestCreate:
         assert (media["desc"], media["path"], media["mime"]) == ("New", "paperless/0000003.pdf", "application/pdf")
         assert media["checksum"] == f"md5-{media['handle']}"
         assert [(a["type"], a["value"]) for a in media["attribute_list"]] == [
-            ("Paperless URL", "http://p/documents/3/details"), ("Paperless ID", "3")]
-        assert paperless.fields[3] == [{"field": 12, "value": created.gramps_id},
-                                       {"field": 14, "value": f"http://g/media/{created.gramps_id}"}]
+            ("Paperless URL", "http://p/documents/3/details"), ("Paperless ID", "3"),
+            ("Object ID", created.gramps_id)]
+        assert created.data["cols"] == {"Object ID": "new"}
+        assert paperless.patches == [(3, [{"field": 12, "value": created.gramps_id},
+                                          {"field": 14, "value": f"http://g/media/{created.gramps_id}"}])]
         assert summary(events)["created"] == 1
 
     def test_preview_writes_nothing(self):
@@ -388,7 +398,7 @@ class TestTranscriptions:
                "content": f"Siggerud\n{TRANSLATION_DELIMITER}\nSiggerud (en)"}
         events = run(Paperless([doc]), gramps)
         assert [(e.entity, e.action) for e in items(events)] == [("doc", "created"), ("note", "created")]
-        assert items(events)[0].data["cols"] == {"transcription": "new", "translation": "new"}
+        assert items(events)[0].data["cols"] == {"transcription": "new", "translation": "new", "Object ID": "new"}
         (media,) = gramps.media.values()
         assert note_types(gramps, media["gramps_id"]) == ["Transcription", "Translation"]
         assert summary(events)["created"] == 1 and summary(events)["tx_created"] == 1
@@ -423,7 +433,7 @@ class TestTranscriptions:
     def test_no_text_yet_is_announced_at_creation(self):
         doc = {"id": 5, "title": "Scan", "custom_fields": [], "tags": [DOC_TAG, TX_TAG], "content": ""}
         events = run(Paperless([doc]), Gramps(), apply=False)
-        assert items(events)[0].data["cols"] == {"transcription": "tagged, no text yet"}
+        assert items(events)[0].data["cols"] == {"transcription": "tagged, no text yet", "Object ID": "new"}
 
 
 # ---- one document at a time
@@ -632,7 +642,7 @@ class Named:
 
     async def names(self, kind):
         self.asked.append(kind)
-        return {"custom_fields": {"gramps id": 12, "gramps url": 14, "source url": 11},
+        return {"custom_fields": {"gramps id": 12, "gramps url": 14, "source url": 11, "local url": 32},
                 "tags": {"transcribed": 43}}[kind]
 
 
@@ -659,6 +669,21 @@ def test_an_unknown_name_stops_the_sync_with_its_name():
     events = run(Named(), None, cfg=cfg)
     assert [e.kind for e in events] == ["error", "summary"]
     assert "custom field 'Link'" in events[0].detail and "custom field 'Qualifier'" in events[0].detail
+
+
+def test_the_local_url_field_is_found_by_name_or_left_as_its_id():
+    paperless = Named()
+    cfg = SyncPaperlessConfig(gramps_id_field_id=12, gramps_url_field_id=14, local_url_field_id="Local URL")
+    got = asyncio.run(sync_paperless.resolve_names(paperless, cfg))
+    assert got.local_url_field_id == 32 and paperless.asked == ["custom_fields"]
+    by_id = replace(cfg, local_url_field_id=32)
+    assert asyncio.run(sync_paperless.resolve_names(paperless, by_id)) is by_id
+
+
+def test_an_unknown_local_url_field_stops_the_sync_with_its_name():
+    cfg = SyncPaperlessConfig(gramps_id_field_id=12, gramps_url_field_id=14, local_url_field_id="Lokal")
+    events = run(Named(), None, cfg=cfg)
+    assert [e.kind for e in events] == ["error", "summary"] and "custom field 'Lokal'" in events[0].detail
 
 
 # ---- the link is the Paperless ID attribute
@@ -726,3 +751,311 @@ def test_the_translation_marker_is_the_configured_one():
     events = run(Paperless([doc]), gramps, cfg=replace(CFG, translation_marker="--- Deutsch ---"))
     assert [e.data["cols"] for e in items(events, "note")] == [{"transcription": "new", "translation": "new"}]
     assert sorted(n["text"]["string"] for n in gramps.notes.values()) == ["Kära mor", "Liebe Mutter"]
+
+
+# ---- the Object ID and the Local URLs
+
+def attrs(media):
+    return [(a["type"], a["value"]) for a in media["attribute_list"]]
+
+
+def object_ids(media):
+    return [v for t, v in attrs(media) if t == "Object ID"]
+
+
+def hand_made(gramps, gid="HAND22", attribute_list=()):
+    """A media made in Gramps by hand, and the document whose Gramps ID field names it"""
+    gramps.media[gid] = {"gramps_id": gid, "handle": f"h-{gid}", "desc": "Letter", "path": "paperless/0000004.pdf",
+                         "mime": "application/pdf", "checksum": f"md5-h-{gid}",
+                         "attribute_list": list(attribute_list)}
+    return {"id": 4, "title": "Letter", "tags": [DOC_TAG], "custom_fields": [{"field": 12, "value": gid}]}
+
+
+class TestObjectId:
+
+    def test_a_synced_media_without_one_gets_its_gramps_id_appended(self):
+        gramps = Gramps()
+        paperless = Paperless([synced(gramps)])
+        gramps.media["DOC111"]["attribute_list"] = [{"type": "Paperless ID", "value": "1"},
+                                                    {"type": "Source", "value": "Box 3"}]
+        preview = run(paperless, gramps, apply=False)
+        assert [(e.entity, e.action, e.data["cols"]) for e in items(preview)] == [
+            ("media", "would_update", {"Object ID": "new"})]
+        assert gramps.updated == [] and summary(preview)["attributes_updated"] == 1
+        events = run(paperless, gramps)
+        assert [(e.entity, e.action, e.data["cols"]) for e in items(events)] == [
+            ("media", "updated", {"Object ID": "new"})]
+        assert attrs(gramps.media["DOC111"]) == [("Paperless ID", "1"), ("Source", "Box 3"), ("Object ID", "DOC111")]
+        assert len(gramps.updated) == 1 and paperless.patches == []
+        assert items(run(paperless, gramps)) == [] and len(gramps.updated) == 1
+
+    @pytest.mark.parametrize("apply", [False, True])
+    def test_an_object_id_that_differs_from_the_gramps_id_is_kept_and_noted(self, apply):
+        gramps = Gramps()
+        paperless = Paperless([synced(gramps)])
+        gramps.media["DOC111"]["attribute_list"][1]["value"] = "PNCK22"
+        events = run(paperless, gramps, apply=apply)
+        (ev,) = items(events)
+        assert (ev.entity, ev.action, ev.source_id, ev.gramps_id, ev.title) == (
+            "media", "skipped", "1", "DOC111", "Letter")
+        assert ev.detail == "Object ID PNCK22 differs from Gramps ID DOC111; left as it is"
+        assert summary(events)["errors"] == 0 and summary(events)["attributes_updated"] == 0
+        assert gramps.updated == [] and object_ids(gramps.media["DOC111"]) == ["PNCK22"]
+
+    def test_an_object_id_written_with_dashes_or_in_lower_case_is_the_gramps_id(self):
+        gramps = Gramps()
+        paperless = Paperless([synced(gramps)])
+        gramps.media["DOC111"]["attribute_list"][1]["value"] = "doc-111"
+        assert items(run(paperless, gramps)) == [] and gramps.updated == []
+
+    def test_several_object_ids_are_left_and_noted(self):
+        gramps = Gramps()
+        paperless = Paperless([synced(gramps)])
+        gramps.media["DOC111"]["attribute_list"].append({"type": "Object ID", "value": "PNCK22"})
+        events = run(paperless, gramps)
+        (ev,) = items(events)
+        assert (ev.action, ev.detail) == (
+            "skipped", "2 Object IDs (DOC111, PNCK22) for Gramps ID DOC111; left as they are")
+        assert summary(events)["errors"] == 0 and gramps.updated == []
+        assert object_ids(gramps.media["DOC111"]) == ["DOC111", "PNCK22"]
+
+    @pytest.mark.parametrize("blank", ["", "   "])
+    def test_a_blank_object_id_is_filled_in_place_without_a_notice(self, blank):
+        gramps = Gramps()
+        paperless = Paperless([synced(gramps)])
+        gramps.media["DOC111"]["attribute_list"][1]["value"] = blank
+        preview = run(paperless, gramps, apply=False)
+        assert [(e.entity, e.action, e.data["cols"]) for e in items(preview)] == [
+            ("media", "would_update", {"Object ID": "new"})]
+        events = run(paperless, gramps)
+        assert [(e.entity, e.action, e.data["cols"]) for e in items(events)] == [
+            ("media", "updated", {"Object ID": "new"})]
+        assert attrs(gramps.media["DOC111"]) == [("Paperless ID", "1"), ("Object ID", "DOC111")]
+        assert summary(events)["attributes_updated"] == 1 and len(gramps.updated) == 1
+        assert items(run(paperless, gramps)) == [] and len(gramps.updated) == 1
+
+    def test_a_blank_object_id_beside_the_gramps_id_is_quiet(self):
+        gramps = Gramps()
+        paperless = Paperless([synced(gramps)])
+        gramps.media["DOC111"]["attribute_list"].insert(1, {"type": "Object ID", "value": ""})
+        assert items(run(paperless, gramps)) == [] and gramps.updated == []
+
+    def test_a_kept_object_id_does_not_hold_back_the_other_changes(self):
+        gramps = Gramps()
+        doc = synced(gramps)
+        doc["title"] = "Letter, 1931"
+        gramps.media["DOC111"]["attribute_list"][1]["value"] = "PNCK22"
+        events = run(Paperless([doc]), gramps)
+        assert [e.action for e in items(events)] == ["skipped", "updated"]
+        assert items(events)[1].data["cols"] == {"title": "'Letter' → 'Letter, 1931'"}
+        media = gramps.media["DOC111"]
+        assert media["desc"] == "Letter, 1931" and object_ids(media) == ["PNCK22"]
+
+    def test_an_adopted_media_gets_one_unless_it_has_one(self):
+        gramps = Gramps()
+        events = run(Paperless([hand_made(gramps)]), gramps)
+        assert [(e.entity, e.action) for e in items(events)] == [("doc", "updated")]
+        assert items(events)[0].data["cols"]["Object ID"] == "new"
+        assert object_ids(gramps.media["HAND22"]) == ["HAND22"] and len(gramps.updated) == 1
+
+        gramps = Gramps()
+        doc = hand_made(gramps, attribute_list=[{"type": "Object ID", "value": "PNCK22"}])
+        events = run(Paperless([doc]), gramps)
+        assert [(e.entity, e.action) for e in items(events)] == [("doc", "updated"), ("media", "skipped")]
+        assert "Object ID" not in items(events)[0].data["cols"]
+        assert object_ids(gramps.media["HAND22"]) == ["PNCK22"] and summary(events)["errors"] == 0
+
+    def test_an_adopted_media_with_a_blank_one_has_it_filled_not_doubled(self):
+        gramps = Gramps()
+        doc = hand_made(gramps, attribute_list=[{"type": "Object ID", "value": ""}])
+        events = run(Paperless([doc]), gramps)
+        assert [(e.entity, e.action) for e in items(events)] == [("doc", "updated")]
+        assert items(events)[0].data["cols"]["Object ID"] == "new"
+        assert attrs(gramps.media["HAND22"]) == [
+            ("Object ID", "HAND22"), ("Paperless URL", "http://p/documents/4/details"), ("Paperless ID", "4")]
+        assert len(gramps.updated) == 1
+
+
+class TestLocalUrls:
+
+    def test_a_new_document_gets_both_in_the_live_formats_and_one_field_patch(self, script_ids):
+        script_ids("B7DGTK")
+        gramps = Gramps()
+        paperless = Paperless([{"id": 1328, "title": "New", "tags": [DOC_TAG], "custom_fields": []}])
+        events = run(paperless, gramps, cfg=LOCAL_CFG)
+        (created,) = items(events)
+        assert (created.action, created.gramps_id) == ("created", "B7DGTK")
+        assert created.data["cols"] == {"Object ID": "new", "Local URL": "new"}
+        assert attrs(gramps.media["B7DGTK"]) == [
+            ("Paperless URL", "http://p/documents/1328/details"), ("Paperless ID", "1328"),
+            ("Object ID", "B7DGTK"), ("Local URL", "http://gda.local:8010/documents/1328/details")]
+        assert paperless.patches == [(1328, [{"field": 12, "value": "B7DGTK"},
+                                             {"field": 14, "value": "http://g/media/B7DGTK"},
+                                             {"field": 32, "value": "http://gda.local:81/media/B7DGTK"}])]
+
+    def test_a_preview_of_a_new_document_names_them_and_writes_nothing(self):
+        gramps = Gramps()
+        paperless = Paperless([{"id": 1328, "title": "New", "tags": [DOC_TAG], "custom_fields": []}])
+        (ev,) = items(run(paperless, gramps, apply=False, cfg=LOCAL_CFG))
+        assert (ev.action, ev.data["cols"]) == ("would_create", {"Object ID": "new", "Local URL": "new"})
+        assert gramps.media == {} and paperless.patches == []
+
+    def test_what_the_sync_wrote_is_in_step_when_the_webhook_brings_it_back(self, script_ids):
+        script_ids("B7DGTK")
+        gramps = Gramps()
+        paperless = Paperless([{"id": 1328, "title": "New", "tags": [DOC_TAG], "custom_fields": []}])
+        run(paperless, gramps, cfg=LOCAL_CFG)
+        paperless.patches.clear()
+        gramps.updated.clear()
+        for apply in (False, True):
+            assert items(run(paperless, gramps, apply=apply, cfg=LOCAL_CFG, doc_ids=[1328])) == []
+        assert paperless.patches == [] and gramps.updated == []
+
+    @pytest.mark.parametrize("apply", [False, True])
+    def test_an_item_already_in_step_writes_nothing_and_says_nothing(self, apply):
+        gramps = Gramps()
+        paperless = Paperless([synced(gramps, local=True), synced(gramps, doc_id=2, gid="DOC222", local=True)])
+        events = run(paperless, gramps, apply=apply, cfg=LOCAL_CFG)
+        assert items(events) == [] and not any(summary(events).values())
+        assert paperless.patches == [] and gramps.updated == []
+
+    def test_missing_values_are_added_in_one_field_patch_and_one_media_update(self):
+        gramps = Gramps()
+        paperless = Paperless([synced(gramps)])
+        gramps.media["DOC111"]["attribute_list"] = [{"type": "Paperless ID", "value": "1"}]
+        expected = [("doc", {"Local URL field": "http://gda.local:81/media/DOC111"}),
+                    ("media", {"Object ID": "new", "Local URL": "new"})]
+        preview = run(paperless, gramps, apply=False, cfg=LOCAL_CFG)
+        assert [(e.entity, e.data["cols"]) for e in items(preview)] == expected
+        assert {e.action for e in items(preview)} == {"would_update"}
+        assert paperless.patches == [] and gramps.updated == []
+        events = run(paperless, gramps, cfg=LOCAL_CFG)
+        assert [(e.entity, e.data["cols"]) for e in items(events)] == expected
+        assert paperless.patches == [(1, [{"field": 12, "value": "DOC111"},
+                                          {"field": 14, "value": "http://g/media/DOC111"},
+                                          {"field": 32, "value": "http://gda.local:81/media/DOC111"}])]
+        assert attrs(gramps.media["DOC111"]) == [("Paperless ID", "1"), ("Object ID", "DOC111"),
+                                                 ("Local URL", "http://gda.local:8010/documents/1/details")]
+        assert len(gramps.updated) == 1
+        assert (summary(events)["links_repaired"], summary(events)["attributes_updated"]) == (1, 2)
+        assert items(run(paperless, gramps, cfg=LOCAL_CFG)) == [] and len(paperless.patches) == 1
+
+    def test_stale_values_are_rewritten_in_place(self):
+        gramps = Gramps()
+        doc = synced(gramps, local=True)
+        doc["custom_fields"][2]["value"] = "http://old.local:81/media/DOC111"
+        gramps.media["DOC111"]["attribute_list"][2]["value"] = "http://old.local:8010/documents/1/details"
+        gramps.media["DOC111"]["attribute_list"].append({"type": "Source", "value": "Box 3"})
+        paperless = Paperless([doc])
+        events = run(paperless, gramps, cfg=LOCAL_CFG)
+        assert [(e.entity, e.action, e.data["cols"]) for e in items(events)] == [
+            ("doc", "updated", {"Local URL field": "http://gda.local:81/media/DOC111"}),
+            ("media", "updated", {"Local URL": "changed"})]
+        assert [cf["value"] for cf in doc["custom_fields"]] == [
+            "DOC111", "http://g/media/DOC111", "http://gda.local:81/media/DOC111"]
+        assert attrs(gramps.media["DOC111"]) == [
+            ("Paperless ID", "1"), ("Object ID", "DOC111"),
+            ("Local URL", "http://gda.local:8010/documents/1/details"), ("Source", "Box 3")]
+        assert items(run(paperless, gramps, cfg=LOCAL_CFG)) == []
+
+    def test_a_duplicated_local_url_collapses_to_one(self):
+        gramps = Gramps()
+        paperless = Paperless([synced(gramps, local=True)])
+        gramps.media["DOC111"]["attribute_list"].append(
+            {"type": "Local URL", "value": "http://gda.local:8010/documents/1/details"})
+        events = run(paperless, gramps, cfg=LOCAL_CFG)
+        assert [(e.entity, e.data["cols"]) for e in items(events)] == [("media", {"Local URL": "changed"})]
+        assert [v for t, v in attrs(gramps.media["DOC111"]) if t == "Local URL"] == [
+            "http://gda.local:8010/documents/1/details"]
+        assert paperless.patches == [] and items(run(paperless, gramps, cfg=LOCAL_CFG)) == []
+
+    def test_a_media_shared_by_two_documents_keeps_its_local_url(self):
+        gramps = Gramps()
+        first = synced(gramps, local=True)
+        second = {"id": 2, "title": "Letter", "tags": [DOC_TAG],
+                  "custom_fields": [{"field": 12, "value": "DOC111"}, {"field": 14, "value": "http://g/media/DOC111"},
+                                    {"field": 32, "value": "http://gda.local:81/media/DOC111"}]}
+        gramps.media["DOC111"]["attribute_list"].append({"type": "Paperless ID", "value": "2"})
+        paperless = Paperless([first, second])
+        for _ in range(2):
+            events = run(paperless, gramps, cfg=LOCAL_CFG)
+            assert not any("Local URL" in e.data["cols"] for e in items(events))
+        assert paperless.patches == []
+        assert [v for t, v in attrs(gramps.media["DOC111"]) if t == "Local URL"] == [
+            "http://gda.local:8010/documents/1/details"]
+
+    def test_an_adopted_media_gets_them_with_its_link(self):
+        gramps = Gramps()
+        paperless = Paperless([hand_made(gramps)])
+        cols = {"Paperless ID": "new", "Object ID": "new", "Local URL": "new",
+                "Gramps URL field": "http://g/media/HAND22", "Local URL field": "http://gda.local:81/media/HAND22"}
+        preview = run(paperless, gramps, apply=False, cfg=LOCAL_CFG)
+        assert [(e.entity, e.action, e.data["cols"]) for e in items(preview)] == [("doc", "would_update", cols)]
+        assert gramps.media["HAND22"]["attribute_list"] == [] and paperless.patches == []
+        events = run(paperless, gramps, cfg=LOCAL_CFG)
+        assert [(e.entity, e.action, e.data["cols"]) for e in items(events)] == [("doc", "updated", cols)]
+        assert attrs(gramps.media["HAND22"]) == [
+            ("Paperless URL", "http://p/documents/4/details"), ("Paperless ID", "4"), ("Object ID", "HAND22"),
+            ("Local URL", "http://gda.local:8010/documents/4/details")]
+        assert len(gramps.updated) == 1
+        assert paperless.patches == [(4, [{"field": 12, "value": "HAND22"},
+                                          {"field": 14, "value": "http://g/media/HAND22"},
+                                          {"field": 32, "value": "http://gda.local:81/media/HAND22"}])]
+        assert items(run(paperless, gramps, cfg=LOCAL_CFG)) == []
+
+    def test_unconfigured_they_are_neither_written_nor_repaired(self):
+        gramps = Gramps()
+        doc = synced(gramps, local=True)
+        doc["custom_fields"][2]["value"] = "http://old.local:81/media/DOC111"
+        gramps.media["DOC111"]["attribute_list"][2]["value"] = "http://old.local:8010/documents/1/details"
+        paperless = Paperless([doc, {"id": 3, "title": "New", "tags": [DOC_TAG], "custom_fields": []}])
+        events = run(paperless, gramps)
+        (created,) = items(events)
+        assert created.data["cols"] == {"Object ID": "new"}
+        assert [t for t, _ in attrs(gramps.media[created.gramps_id])] == [
+            "Paperless URL", "Paperless ID", "Object ID"]
+        assert [cf["field"] for cf in paperless.fields[3]] == [12, 14] and 1 not in paperless.fields
+        assert doc["custom_fields"][2]["value"] == "http://old.local:81/media/DOC111"
+        assert gramps.media["DOC111"]["attribute_list"][2]["value"] == "http://old.local:8010/documents/1/details"
+
+    @pytest.mark.parametrize("off", [{"gramps_local_url": ""}, {"local_url_field_id": None}])
+    def test_the_field_needs_both_its_id_and_the_gramps_local_url(self, off):
+        gramps = Gramps()
+        paperless = Paperless([{"id": 3, "title": "New", "tags": [DOC_TAG], "custom_fields": []}])
+        (created,) = items(run(paperless, gramps, cfg=replace(LOCAL_CFG, **off)))
+        assert [cf["field"] for cf in paperless.fields[3]] == [12, 14]
+        assert ("Local URL", "http://gda.local:8010/documents/3/details") in attrs(gramps.media[created.gramps_id])
+
+    def test_the_attribute_needs_the_paperless_local_url(self):
+        gramps = Gramps()
+        paperless = Paperless([{"id": 3, "title": "New", "tags": [DOC_TAG], "custom_fields": []}])
+        (created,) = items(run(paperless, gramps, cfg=replace(LOCAL_CFG, local_url="")))
+        assert created.data["cols"] == {"Object ID": "new"}
+        assert "Local URL" not in [t for t, _ in attrs(gramps.media[created.gramps_id])]
+        assert [cf["field"] for cf in paperless.fields[3]] == [12, 14, 32]
+
+
+class TestRelease:
+
+    def test_the_local_url_field_is_emptied_with_the_other_two(self):
+        gramps = Gramps()
+        doc = synced(gramps, local=True)
+        asyncio.run(sync_paperless.release_document(Paperless([doc]), LOCAL_CFG, 1))
+        assert [cf["value"] for cf in doc["custom_fields"]] == [None, None, None] and doc["tags"] == []
+
+    def test_a_local_url_field_left_on_its_own_is_emptied_when_configured(self):
+        doc = {"id": 1, "title": "Letter", "tags": [], "custom_fields": [
+            {"field": 12, "value": None}, {"field": 32, "value": "http://gda.local:81/media/DOC111"}]}
+        paperless = Paperless([doc])
+        asyncio.run(sync_paperless.release_document(paperless, CFG, 1))
+        assert paperless.patches == []
+        asyncio.run(sync_paperless.release_document(paperless, LOCAL_CFG, 1))
+        assert paperless.patches == [(1, [{"field": 12, "value": None}, {"field": 32, "value": None}])]
+
+    def test_a_document_whose_media_was_deleted_has_all_three_emptied(self):
+        gramps = Gramps()
+        doc = synced(gramps, local=True)
+        del gramps.media["DOC111"]
+        events = run(Paperless([doc]), gramps, cfg=LOCAL_CFG)
+        assert [e.action for e in items(events)] == ["removed"] and gramps.created == []
+        assert [cf["value"] for cf in doc["custom_fields"]] == [None, None, None]

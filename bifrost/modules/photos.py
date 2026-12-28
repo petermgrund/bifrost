@@ -17,6 +17,9 @@ from . import sync_immich as si
 from .sync_immich import SyncError, compose_description, registered_gid
 
 PAGE_SIZE = 24
+ORIGINAL_LABEL = "Original"
+EDITED_LABEL = "Edited"
+IMMICH_NOON = "T12:00:00-06:00"
 _LINK_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
 LINK_MAX = 2000
 
@@ -102,10 +105,7 @@ async def labels_for(client: ImmichClient, asset_ids: list[str]) -> dict[str, st
     return {aid: label for aid, label in found if label}
 
 
-async def set_version_label(accounts: list[ImmichClient], asset_id: str, label: str) -> None:
-    label = (label or "").strip()
-    asset = await si._merged_one(accounts, asset_id)
-    client, _err = await si.owner_client(accounts, asset)
+async def _write_label(client: ImmichClient, asset_id: str, label: str) -> None:
     record = dict((await client.get_asset_metadata(asset_id)).get(si.METADATA_KEY) or {})
     record.pop("version_label", None)
     if label:
@@ -114,6 +114,48 @@ async def set_version_label(accounts: list[ImmichClient], asset_id: str, label: 
         await client.upsert_asset_metadata(asset_id, si.METADATA_KEY, record)
     else:
         await client.delete_asset_metadata(asset_id, si.METADATA_KEY)
+
+
+async def set_version_label(accounts: list[ImmichClient], asset_id: str, label: str) -> None:
+    asset = await si._merged_one(accounts, asset_id)
+    client, _err = await si.owner_client(accounts, asset)
+    await _write_label(client, asset_id, (label or "").strip())
+
+
+async def label_upload(client: ImmichClient, old_id: str, new_id: str, member_ids: list[str]) -> None:
+    labels = await labels_for(client, [old_id, new_id, *member_ids])
+    taken = {label.lower() for label in labels.values()}
+    if old_id not in labels and ORIGINAL_LABEL.lower() not in taken:
+        await _write_label(client, old_id, ORIGINAL_LABEL)
+    if new_id not in labels:
+        name, n = EDITED_LABEL, 2
+        while name.lower() in taken:
+            name, n = f"{EDITED_LABEL} {n}", n + 1
+        await _write_label(client, new_id, name)
+
+
+def immich_day(asset: dict) -> str:
+    return (asset.get("localDateTime") or "")[:10]
+
+
+async def write_date(client: ImmichClient, asset: dict, day: str | None) -> str | None:
+    """Move the asset's Immich date to noon on the day unless it is on that day already"""
+    if not day or immich_day(asset) == day:
+        return None
+    await client.update_asset(asset["id"], dateTimeOriginal=day + IMMICH_NOON)
+    await _wait_for_day(client, asset["id"], day)
+    return day
+
+
+async def _wait_for_day(client: ImmichClient, asset_id: str, day: str,
+                        tries: int = 25, pause: float = 0.2) -> None:
+    for _ in range(tries):
+        try:
+            if immich_day(await client.get_asset(asset_id)) == day:
+                return
+        except ImmichError:
+            return
+        await asyncio.sleep(pause)
 
 
 def _member(m: dict, primary: str | None) -> dict:
@@ -246,11 +288,9 @@ async def _primary_and_client(accounts: list[ImmichClient], asset_id: str) -> tu
     return asset, client
 
 
-async def add_version(gramps: GrampsClient, accounts: list[ImmichClient], cfg: SyncImmichConfig,
-                      asset_id: str, new_id: str, place_rows: dict | None = None,
-                      registered: dict[str, str] | None = None) -> dict:
-    if registered is None:
-        registered = await si.registered_map(gramps)
+async def _stack_version(accounts: list[ImmichClient], cfg: SyncImmichConfig, asset_id: str,
+                         new_id: str, registered: dict[str, str]) -> tuple[str, list[str]]:
+    """Stack the new asset with the photo; the main image's id and the members' ids"""
     primary, client = await _primary_and_client(accounts, asset_id)
     if new_id == asset_id:
         raise SyncError(400, "that is this photo's main image")
@@ -271,7 +311,17 @@ async def add_version(gramps: GrampsClient, accounts: list[ImmichClient], cfg: S
     else:
         await client.create_stack([asset_id] + others + [new_id])
         main_id = asset_id
-    await match_all(accounts, client, cfg, main_id, [asset_id, *others, new_id])
+    members = [asset_id, *others, new_id]
+    await match_all(accounts, client, cfg, main_id, members)
+    return main_id, members
+
+
+async def add_version(gramps: GrampsClient, accounts: list[ImmichClient], cfg: SyncImmichConfig,
+                      asset_id: str, new_id: str, place_rows: dict | None = None,
+                      registered: dict[str, str] | None = None) -> dict:
+    if registered is None:
+        registered = await si.registered_map(gramps)
+    main_id, _members = await _stack_version(accounts, cfg, asset_id, new_id, registered)
     return await load(gramps, accounts, cfg, main_id, place_rows, registered=registered)
 
 
@@ -279,11 +329,15 @@ async def upload_version(gramps: GrampsClient, accounts: list[ImmichClient], cfg
                          asset_id: str, filename: str, data, modified_at: str,
                          place_rows: dict | None = None,
                          registered: dict[str, str] | None = None) -> tuple[str, dict]:
+    if registered is None:
+        registered = await si.registered_map(gramps)
     _primary, client = await _primary_and_client(accounts, asset_id)
     when = modified_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
     new_id = (await client.upload_asset(filename, data, when))["id"]
     await _wait_for_thumbnail(client, new_id)
-    return new_id, await add_version(gramps, accounts, cfg, asset_id, new_id, place_rows, registered)
+    main_id, members = await _stack_version(accounts, cfg, asset_id, new_id, registered)
+    await label_upload(client, asset_id, new_id, members)
+    return new_id, await load(gramps, accounts, cfg, main_id, place_rows, registered=registered)
 
 
 async def _wait_for_thumbnail(client: ImmichClient, asset_id: str,
@@ -354,8 +408,11 @@ async def promote(accounts: list[ImmichClient], cfg: SyncImmichConfig, gramps: G
         raise SyncError(404, "that is not a version of this photo")
     member = await si._merged_one(accounts, member_id)
     await match_version(client, cfg, primary, member)
-    await client.update_stack(primary["stack"]["id"], member_id)
     gid = registered_gid(registered, asset_id, member_ids)
+    media = await gramps.get_media_by_gramps_id(gid) if gid else None
+    if media and dates.date_from_gramps(media.get("date"))[0]:
+        await write_date(client, member, dates.anchor_day(media["date"]))
+    await client.update_stack(primary["stack"]["id"], member_id)
     if redraw_faces and gid:
         await clear_face_rects(gramps, gid)
     return member_id
@@ -461,6 +518,7 @@ async def load(gramps: GrampsClient, accounts: list[ImmichClient], cfg: SyncImmi
         sg["gramps_id"] = registered_gid(registered, sg["asset_id"])
     media, gramps_error, change = None, None, None
     date_readonly = None
+    immich_date = immich_day(asset)
     places: list[dict] = []
     if gid:
         media, notes, holders, gramps_error = await _gramps_side(gramps, gid)
@@ -471,6 +529,8 @@ async def load(gramps: GrampsClient, accounts: list[ImmichClient], cfg: SyncImmi
         links = si.media_links(media)
         places = [_place_info(h.get("gramps_id") or "", place_rows, h) for h in holders if h.get("gramps_id")]
         change = media.get("change")
+        if immich_date == dates.anchor_day(media.get("date")):
+            immich_date = ""
     else:
         date_form_ = None
         notes_text, links = "", []
@@ -495,7 +555,7 @@ async def load(gramps: GrampsClient, accounts: list[ImmichClient], cfg: SyncImmi
         "label": labels.get(asset_id, ""),
         "date": date_form_,
         "date_readonly": date_readonly,
-        "immich_date": (asset.get("localDateTime") or "")[:10],
+        "immich_date": immich_date,
         "place": places[0] if len(places) == 1 else None,
         "places": places,
         "tags": sorted(tags),
@@ -571,22 +631,22 @@ async def save(gramps: GrampsClient, accounts: list[ImmichClient], cfg: SyncImmi
     gid = registered_gid(registered, asset_id, member_ids)
     current_desc = ((asset.get("exifInfo") or {}).get("description") or "").strip()
     filled = any([form["title"], form["date"], form["place_gramps_id"], form["notes"], form["links"]])
-    warning = None
+    warnings: list[str] = []
 
     async def copy_title(title: str, gid: str | None) -> None:
-        nonlocal warning
         wanted = compose_description(title, None)
         if wanted == current_desc:
             return
         try:
             await client.update_asset(asset_id, description=wanted)
         except ImmichError as exc:
-            warning = f"description not updated: {exc.message}"
+            warnings.append(f"description not updated: {exc.message}")
 
     if not gid and not filled:
         await copy_title("", None)
         yield SyncEvent(kind="summary", entity="media", detail="nothing to add",
-                        data={"gramps_id": None, "created": False, "changed": {}, "warning": warning})
+                        data={"gramps_id": None, "created": False, "changed": {},
+                              "warning": "; ".join(warnings) or None})
         return
 
     new_place = None
@@ -665,7 +725,13 @@ async def save(gramps: GrampsClient, accounts: list[ImmichClient], cfg: SyncImmi
                             detail="added to the gallery" if new_place else "taken out of the gallery")
 
     await copy_title(media["desc"], gid)
-    if warning:
+    immich_date = None
+    if form["date"]:
+        try:
+            immich_date = await write_date(client, asset, dates.anchor_day(media["date"]))
+        except ImmichError as exc:
+            warnings.append(f"Immich date not updated: {exc.message}")
+    for warning in warnings:
         yield _item("media", "skipped", asset_id, gid, media["desc"], detail=warning)
 
     if not created:
@@ -679,7 +745,8 @@ async def save(gramps: GrampsClient, accounts: list[ImmichClient], cfg: SyncImmi
     yield SyncEvent(kind="summary", entity="media", gramps_id=gid, title=media["desc"],
                     detail="created" if created else "saved",
                     data={"gramps_id": gid, "created": created, "changed": changed,
-                          "note": note_action, "place": place_name, "warning": warning})
+                          "note": note_action, "place": place_name, "immich_date": immich_date,
+                          "warning": "; ".join(warnings) or None})
 
 
 async def match_all(accounts: list[ImmichClient], client: ImmichClient, cfg: SyncImmichConfig,

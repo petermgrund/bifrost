@@ -96,6 +96,10 @@ def _attr(attr_type: str, value: str) -> dict:
             "private": False, "citation_list": [], "note_list": []}
 
 
+def _values(media: dict, attr_type: str) -> list[str]:
+    return [a.get("value") or "" for a in media.get("attribute_list") or [] if a.get("type") == attr_type]
+
+
 def attribute_value(raw, options: dict | None = None) -> str | None:
     """A custom field's value as attribute text: a select option becomes its label,
     a list joins its members, and nothing at all is None"""
@@ -179,7 +183,7 @@ class NamesError(Exception):
 async def resolve_names(paperless: PaperlessClient, cfg: SyncPaperlessConfig) -> SyncPaperlessConfig:
     """The config with every custom field and tag written as a name replaced by its Paperless id"""
     fields = [cfg.gramps_id_field_id, cfg.gramps_url_field_id, cfg.date_qualifier_field_id,
-              *(f for f, _ in cfg.attribute_fields)]
+              cfg.local_url_field_id, *(f for f, _ in cfg.attribute_fields)]
     if not any(isinstance(v, str) for v in (*fields, cfg.transcription_tag_id)):
         return cfg
     by_kind: dict[str, dict[str, int]] = {}
@@ -200,6 +204,7 @@ async def resolve_names(paperless: PaperlessClient, cfg: SyncPaperlessConfig) ->
         gramps_id_field_id=await ident("custom_fields", "custom field", cfg.gramps_id_field_id),
         gramps_url_field_id=await ident("custom_fields", "custom field", cfg.gramps_url_field_id),
         date_qualifier_field_id=await ident("custom_fields", "custom field", cfg.date_qualifier_field_id),
+        local_url_field_id=await ident("custom_fields", "custom field", cfg.local_url_field_id),
         transcription_tag_id=await ident("tags", "tag", cfg.transcription_tag_id),
         attribute_fields=tuple([(await ident("custom_fields", "custom field", f), name)
                                 for f, name in cfg.attribute_fields]),
@@ -214,7 +219,7 @@ def _blank_fields(doc: dict, field_ids: set) -> list[dict]:
 
 
 async def release_document(paperless: PaperlessClient, cfg: SyncPaperlessConfig, doc_id: int) -> None:
-    """Stop syncing a document: empty its Gramps ID and URL fields and take its sync tags off"""
+    """Stop syncing a document: empty its Gramps ID, URL and Local URL fields and take its sync tags off"""
     cfg = await resolve_names(paperless, cfg)
     try:
         doc = await paperless.get_document(doc_id)
@@ -223,6 +228,8 @@ async def release_document(paperless: PaperlessClient, cfg: SyncPaperlessConfig,
             return
         raise
     keys = {cfg.gramps_id_field_id, cfg.gramps_url_field_id}
+    if cfg.local_url_field_id:
+        keys.add(cfg.local_url_field_id)
     if any(cf["field"] in keys and cf.get("value") for cf in doc.get("custom_fields") or []):
         await paperless.patch_custom_fields(doc_id, _blank_fields(doc, keys))
     sync_ids = {tid for name in cfg.sync_tags if (tid := await paperless.resolve_tag_id(name)) is not None}
@@ -327,6 +334,11 @@ async def sync(
         return {name: attribute_value(PaperlessClient.custom_field_value(doc, fid), attr_options.get(fid))
                 for fid, name in attr_fields}
 
+    def _local_attrs(doc_id: int) -> dict[str, str]:
+        return {codes.LOCAL_URL_ATTR: f"{cfg.local_url}/documents/{doc_id}/details"} if cfg.local_url else {}
+
+    local_field = cfg.local_url_field_id if cfg.gramps_local_url else None
+
     listed_ids: dict[str, set[str]] = {}
     if cfg.link_attributes and documents:
         listed_ids, problems = await links.read_lists(cfg.link_attributes)
@@ -355,6 +367,8 @@ async def sync(
                     cols["translation"] = "new"
             else:
                 cols["transcription"] = "tagged, no text yet"
+        cols[codes.OBJECT_ATTR] = "new"
+        cols.update(dict.fromkeys(_local_attrs(doc["id"]), "new"))
         for name, value in _wanted_attributes(doc).items():
             if value is not None:
                 cols[name] = "new"
@@ -387,6 +401,8 @@ async def sync(
     async def _write_back(doc: dict, gid: str) -> None:
         updates = {cfg.gramps_id_field_id: gid,
                    cfg.gramps_url_field_id: f"{cfg.gramps_public_url}/media/{gid}"}
+        if local_field:
+            updates[local_field] = f"{cfg.gramps_local_url}/media/{gid}"
         cfs = [{**cf, "value": updates[cf["field"]]} if cf["field"] in updates else cf
                for cf in doc.get("custom_fields") or []]
         present = {cf["field"] for cf in cfs}
@@ -449,22 +465,33 @@ async def sync(
             wanted_url = f"{cfg.gramps_public_url}/media/{gid}"
             stale_url = bool(cfg.gramps_public_url) and (
                 PaperlessClient.custom_field_value(doc, cfg.gramps_url_field_id) != wanted_url)
-            stale_fields = field_gid != gid or stale_url
+            wanted_local = f"{cfg.gramps_local_url}/media/{gid}"
+            stale_local = bool(local_field) and (
+                PaperlessClient.custom_field_value(doc, local_field) != wanted_local)
+            stale_fields = field_gid != gid or stale_url or stale_local
             if adopted or stale_fields:
                 rcols: dict = {}
                 if adopted:
+                    local = {n: v for n, v in _local_attrs(doc_id).items() if not _values(media, n)}
                     rcols["Paperless ID"] = "new"
+                    if not codes.object_ids(media):
+                        rcols[codes.OBJECT_ATTR] = "new"
+                    rcols.update(dict.fromkeys(local, "new"))
+                    media["attribute_list"] = [
+                        *(media.get("attribute_list") or []),
+                        _attr("Paperless URL", f"{cfg.public_url}/documents/{doc_id}/details"),
+                        _attr("Paperless ID", str(doc_id))]
+                    codes.add_object_id(media)
+                    media["attribute_list"] += [_attr(n, v) for n, v in local.items()]
                 if field_gid != gid:
                     rcols["Gramps ID field"] = f"{field_gid or '(empty)'} → {gid}"
                 if stale_url:
                     rcols["Gramps URL field"] = wanted_url
+                if stale_local:
+                    rcols["Local URL field"] = wanted_local
                 if apply:
                     try:
                         if adopted:
-                            media["attribute_list"] = [
-                                *(media.get("attribute_list") or []),
-                                _attr("Paperless URL", f"{cfg.public_url}/documents/{doc_id}/details"),
-                                _attr("Paperless ID", str(doc_id))]
                             _stamp(media)
                             await gramps.update_media(media["handle"], media)
                             (await _registered())[str(doc_id)] = gid
@@ -529,6 +556,8 @@ async def sync(
                 "attribute_list": [
                     _attr("Paperless URL", f"{cfg.public_url}/documents/{doc_id}/details"),
                     _attr("Paperless ID", str(doc_id)),
+                    _attr(codes.OBJECT_ATTR, gid),
+                    *(_attr(n, v) for n, v in _local_attrs(doc_id).items()),
                 ],
             }
             if date_obj := _date_of(doc):
@@ -601,7 +630,17 @@ async def sync(
                     media["date"] = date_obj
                     media_dirty = True
                 counts["dates_updated"] += 1
-            wanted = {**_wanted_attributes(doc), **_wanted_links(gid)}
+            if not codes.object_ids(media):
+                mcols[codes.OBJECT_ATTR] = "new"
+                counts["attributes_updated"] += 1
+                if apply:
+                    codes.add_object_id(media)
+                    media_dirty = True
+            elif notice := codes.object_id_notice(media):
+                yield SyncEvent(kind="item", entity="media", action="skipped", source_id=str(doc_id),
+                                gramps_id=gid, title=title, detail=notice)
+            own_doc = [s for s in codes.sources_of(media) if s[0] == "paperless"] == [("paperless", str(doc_id))]
+            wanted = {**_wanted_attributes(doc), **(_local_attrs(doc_id) if own_doc else {}), **_wanted_links(gid)}
             acols = attribute_changes(media, wanted)
             if acols:
                 mcols.update(acols)

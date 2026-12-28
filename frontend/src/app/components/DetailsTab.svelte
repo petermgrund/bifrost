@@ -25,6 +25,9 @@
   const date = $derived(dateOf(form.date));
   const heldDate = $derived(!!rec.date_readonly && !form.date.replace);
   const manyPlaces = $derived((rec.places || []).length > 1);
+  const offerImmich = $derived(
+    !heldDate && !!rec.immich_date && !form.date.year.trim() && form.date.month === '0' && !form.date.day.trim(),
+  );
 
   const placeItems = $derived.by(() => {
     const q = placeQ.trim().toLowerCase();
@@ -64,6 +67,14 @@
     form.date.day = '';
   }
 
+  function useImmichDate() {
+    const [year, month, day] = rec.immich_date.split('-');
+    form.date.year = year;
+    form.date.month = String(+month);
+    form.date.day = String(+day);
+    form.date.modifier = 'regular';
+    form.date.quality = 'regular';
+  }
 </script>
 
 {#snippet openLink()}
@@ -151,6 +162,17 @@
         >
           {grampsDate(date)}
         </Badge>
+      {:else if offerImmich}
+        <Button
+          size="tiny"
+          variant="outline"
+          color="secondary"
+          shape="round"
+          class="self-start font-mono font-normal"
+          onclick={useImmichDate}
+        >
+          {rec.immich_date}
+        </Button>
       {/if}
     {/if}
     </div>

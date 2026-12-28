@@ -6,7 +6,7 @@ import pytest
 from bifrost.core.clients.gramps import GrampsClient, GrampsError
 from bifrost.core.clients.immich import ImmichError
 from bifrost.core.config import LinkAttribute, SyncImmichConfig
-from bifrost.modules import sync_immich
+from bifrost.modules import codes, sync_immich
 from bifrost.modules.sync_immich import PERSON_ATTR, SyncError, translate_path
 
 MAPPINGS = (
@@ -417,7 +417,8 @@ class TestPreviews:
         im = FakeImmich(assets={"a1b2c3": {**heic(), "exifInfo": {"description": "T"}}})
         im.previews["a1b2c3"] = ("jpeg", "image/jpeg")
         media = {"gramps_id": "BBBBBB", "handle": "h1", "desc": "T", "path": "immich/img.heic",
-                 "mime": "image/heic", "attribute_list": [sync_immich._attr("Immich ID", "a1b2c3")]}
+                 "mime": "image/heic", "attribute_list": [sync_immich._attr("Immich ID", "a1b2c3"),
+                                                          sync_immich._attr("Object ID", "BBBBBB")]}
         events = run_scan(im, FakeGramps({"BBBBBB": media}), cfg=PREVIEW_CFG)
         rows = actions(events, "would_update")
         assert len(rows) == 1
@@ -514,7 +515,8 @@ class TestSyncAssetsScan:
         gr = FakeGramps({"BBBBBB": {"gramps_id": "BBBBBB", "handle": "h1",
                                     "desc": "Gramps title", "path": "immich/img.jpg",
                                     "attribute_list": [
-                                        {"type": "Immich ID", "value": "a1"}]}})
+                                        {"type": "Immich ID", "value": "a1"},
+                                        {"type": "Object ID", "value": "BBBBBB"}]}})
         events = run_scan(im, gr)
         updates = actions(events, "would_update")
         assert len(updates) == 1 and set(updates[0].data["cols"]) == {"description"}
@@ -545,7 +547,8 @@ class TestSyncAssetsScan:
         im = FakeImmich(assets={"a1": titled(asset("a1", "img.jpg"))}, tagged=set())
         gr = FakeGramps({"BBBBBB": {"gramps_id": "BBBBBB", "handle": "h1", "desc": "t",
                                     "path": "immich/img.jpg", "checksum": "",
-                                    "attribute_list": [{"type": "Immich ID", "value": "a1"}]}})
+                                    "attribute_list": [{"type": "Immich ID", "value": "a1"},
+                                                       {"type": "Object ID", "value": "BBBBBB"}]}})
         preview = run_scan(im, gr)
         assert [u.data["cols"] for u in actions(preview, "would_update")] == [{"checksum": "missing"}]
         run_scan(im, gr, apply=True)
@@ -580,7 +583,8 @@ class TestSyncAssetsScan:
         gr = FakeGramps({"BBBBBB": {"gramps_id": "BBBBBB", "handle": "h1",
                                     "desc": "t", "path": "immich/img.jpg",
                                     "attribute_list": [
-                                        {"type": "Immich ID", "value": "a1"}]}})
+                                        {"type": "Immich ID", "value": "a1"},
+                                        {"type": "Object ID", "value": "BBBBBB"}]}})
         events = run_scan(im, gr, apply=True)
         assert gr.created == [] and gr.updated == []
         assert summary_of(events).data["skipped"] == 1
@@ -594,7 +598,7 @@ class TestSyncAssetsScan:
             stacks=stacks, tagged=set())
         gr = FakeGramps({"BBBBBB": {"gramps_id": "BBBBBB", "handle": "h1",
                                     "desc": "T", "path": "immich/old.jpg",
-                                    "attribute_list": []}})
+                                    "attribute_list": [{"type": "Object ID", "value": "BBBBBB"}]}})
         events = run_scan(im, gr)
         updates = actions(events, "would_update")
         assert len(updates) == 1
@@ -630,7 +634,9 @@ class TestSyncAssetsScan:
         im = FakeImmich(assets={"a1": a})
         gr = FakeGramps({"BBBBBB": {"gramps_id": "BBBBBB", "handle": "h1",
                                     "desc": "Gramps title", "path": "immich/img.jpg",
-                                    "date": None, "attribute_list": [{"type": "Immich ID", "value": "a1"}]}})
+                                    "date": None, "attribute_list": [
+                                        {"type": "Immich ID", "value": "a1"},
+                                        {"type": "Object ID", "value": "BBBBBB"}]}})
         events = run_scan(im, gr, apply=True)
         assert gr.updated == []
         assert gr.media["BBBBBB"]["date"] is None
@@ -650,7 +656,8 @@ class TestSyncAssetsScan:
                         stacks=stacks, tagged=set())
         gr = FakeGramps({"BBBBBB": {"gramps_id": "BBBBBB", "handle": "h1",
                                     "desc": "T", "path": "immich/old.jpg",
-                                    "date": None, "attribute_list": []}})
+                                    "date": None,
+                                    "attribute_list": [{"type": "Object ID", "value": "BBBBBB"}]}})
         preview = run_scan(im, gr)
         updates = actions(preview, "would_update")
         assert len(updates) == 1
@@ -809,7 +816,8 @@ class TestSyncOneAsset:
         assert summary.data["created"] is True
         assert summary.data["title"] == "img.jpg"
         assert "date" not in gr.created[0] and gr.updated_places == []
-        assert [(a["type"], a["value"]) for a in gr.created[0]["attribute_list"]] == [("Immich ID", "a1")]
+        assert [(a["type"], a["value"]) for a in gr.created[0]["attribute_list"]] == [
+            ("Immich ID", "a1"), ("Object ID", summary.data["gramps_id"])]
         assert gr.created[0]["gramps_id"] == summary.data["gramps_id"]
 
     def test_rerun_resumes_via_register_only(self):
@@ -971,6 +979,16 @@ class TestUpdatePlan:
                 self.MAPPED,
             )
 
+    def test_a_missing_object_id_is_a_column(self):
+        media = {"gramps_id": "BBBBBB", "desc": "t", "checksum": "c"}
+        assert sync_immich.update_plan({"tags": []}, media, self.MAPPED) == {"Object ID": "new"}
+
+    @pytest.mark.parametrize("value", ["BBBBBB", "K7MPQR"])
+    def test_an_object_id_present_is_never_planned_over(self, value):
+        media = {"gramps_id": "BBBBBB", "desc": "t", "checksum": "c",
+                 "attribute_list": [sync_immich._attr("Object ID", value)]}
+        assert sync_immich.update_plan({"tags": []}, media, self.MAPPED) == {}
+
 
 class TestImmichFieldsStayInImmich:
 
@@ -982,7 +1000,8 @@ class TestImmichFieldsStayInImmich:
         im = FakeImmich(assets={"a1": a})
         gr = FakeGramps({"BBBBBB": {"gramps_id": "BBBBBB", "handle": "h1", "date": None,
                                     "desc": "Grandma, 1920", "path": "immich/img.jpg",
-                                    "attribute_list": [{"type": "Immich ID", "value": "a1"}]}})
+                                    "attribute_list": [{"type": "Immich ID", "value": "a1"},
+                                                       {"type": "Object ID", "value": "BBBBBB"}]}})
         events = run_scan(im, gr)
         updates = actions(events, "would_update")
         assert len(updates) == 1 and set(updates[0].data["cols"]) == {"description"}
@@ -1245,7 +1264,8 @@ class TestIdTags:
     def _media(self, gid="BBBBBB", asset_id="a1"):
         return {gid: {"gramps_id": gid, "handle": "h1", "desc": "t",
                       "path": "immich/img.jpg",
-                      "attribute_list": [{"type": "Immich ID", "value": asset_id}]}}
+                      "attribute_list": [{"type": "Immich ID", "value": asset_id},
+                                         {"type": "Object ID", "value": gid}]}}
 
     def test_plan_proposes_a_missing_tag(self):
         assert sync_immich.id_tag_plan(asset("a1"), "BBBBBB", ID_CFG) == {"id tag": "ID/BBBBBB"}
@@ -1349,6 +1369,184 @@ class TestIdTags:
         im = FakeImmich(assets={"a1": asset("a1")}, tagged={"a1"})
         run_scan(im, FakeGramps(), apply=True, cfg=CFG)
         assert im.upserted == []
+
+
+URL_CFG = SyncImmichConfig(path_mappings=(("/up/", "immich/"),), id_tag_prefix="",
+                           public_url="https://i.example")
+
+
+def object_ids(media):
+    return [a["value"] for a in media.get("attribute_list") or [] if a["type"] == "Object ID"]
+
+
+def items(events):
+    return [e for e in events if e.kind == "item"]
+
+
+class TestObjectId:
+
+    def _synced(self, *values, gid="BBBBBB", aid="a1", attrs=()):
+        mint(gid, aid)
+        return FakeGramps({gid: {"gramps_id": gid, "handle": "h1", "desc": "t", "path": "immich/img.jpg",
+                                 "attribute_list": [*attrs, *({"type": "Object ID", "value": v}
+                                                              for v in values)]}})
+
+    def _in_step(self):
+        return FakeImmich(assets={"a1": titled(asset("a1"))})
+
+    def _one(self, gr, im, update=True, cfg=CFG, gramps_id=None):
+        async def collect():
+            return [e async for e in sync_immich.sync_one_asset(
+                gr, [im], cfg, "a1", gramps_id=gramps_id, update=update)]
+        return asyncio.run(collect())
+
+    def test_a_new_media_carries_its_gramps_id_as_its_object_id(self):
+        im = FakeImmich(assets={"a1": asset("a1")}, tagged={"a1"})
+        gr = FakeGramps()
+        run_scan(im, gr, apply=True, cfg=URL_CFG)
+        (media,) = gr.created
+        assert [(a["type"], a["value"]) for a in media["attribute_list"]] == [
+            ("Immich ID", "a1"), ("Immich URL", "https://i.example/photos/a1"),
+            ("Object ID", media["gramps_id"])]
+
+    def test_with_codes_off_the_object_id_is_the_gramps_number(self):
+        gr = FakeGramps({"O0007": {"gramps_id": "O0007", "handle": "h7", "path": "x.jpg"}})
+        cfg = SyncImmichConfig(path_mappings=(("/up/", "immich/"),), id_tag_prefix="", codes=False)
+        events = self._one(gr, FakeImmich(assets={"a1": asset("a1")}), update=False, cfg=cfg)
+        assert summary_of(events).data["gramps_id"] == "O0008"
+        assert object_ids(gr.media["O0008"]) == ["O0008"]
+
+    def test_a_typed_code_becomes_the_object_id_as_normalized(self):
+        gr = FakeGramps()
+        self._one(gr, FakeImmich(assets={"a1": asset("a1")}), update=False, gramps_id="abc-def")
+        assert object_ids(gr.media["ABCDEF"]) == ["ABCDEF"]
+
+    def test_a_synced_media_without_one_gets_it_on_the_update_pass(self):
+        im, gr = self._in_step(), self._synced()
+        preview = run_scan(im, gr)
+        assert [(e.action, e.data["cols"]) for e in items(preview)] == [
+            ("would_update", {"Object ID": "new"})]
+        assert gr.updated == []
+        events = run_scan(im, gr, apply=True)
+        assert [(e.action, e.data["cols"]) for e in items(events)] == [("updated", {"Object ID": "new"})]
+        assert len(gr.updated) == 1 and object_ids(gr.media["BBBBBB"]) == ["BBBBBB"]
+        s = summary_of(events).data
+        assert (s["attributes_updated"], s["errors"]) == (1, 0)
+        assert items(run_scan(im, gr, apply=True)) == [] and len(gr.updated) == 1
+
+    @pytest.mark.parametrize("value", ["BBBBBB", "bbb-bbb", " BBB BBB "])
+    def test_an_object_id_matching_the_gramps_id_is_left_alone(self, value):
+        im, gr = self._in_step(), self._synced(value)
+        assert items(run_scan(im, gr)) == []
+        events = run_scan(im, gr, apply=True)
+        assert items(events) == [] and gr.updated == []
+        assert object_ids(gr.media["BBBBBB"]) == [value]
+        assert summary_of(events).data["skipped"] == 1
+
+    def test_a_differing_object_id_is_kept_with_a_notice(self):
+        im, gr = self._in_step(), self._synced("K7MPQR")
+        for apply in (False, True):
+            events = run_scan(im, gr, apply=apply)
+            rows = [(e.action, e.entity, e.source_id, e.gramps_id, e.title, e.detail) for e in items(events)]
+            assert rows == [("skipped", "media", "a1", "BBBBBB", "t",
+                             "Object ID K7MPQR differs from Gramps ID BBBBBB; left as it is")]
+            assert summary_of(events).data["errors"] == 0
+        assert gr.updated == [] and object_ids(gr.media["BBBBBB"]) == ["K7MPQR"]
+
+    def test_an_apply_for_other_photos_leaves_out_the_notice(self):
+        im, gr = self._in_step(), self._synced("K7MPQR")
+        assert items(run_scan(im, gr, apply=True, selected={"media:zz"})) == []
+        events = run_scan(im, gr, apply=True, selected={"media:a1"})
+        assert [(e.action, e.source_id) for e in items(events)] == [("skipped", "a1")]
+        assert gr.updated == []
+
+    @pytest.mark.parametrize("values", [("BBBBBB", "K7MPQR"), ("BBBBBB", "BBBBBB")])
+    def test_several_object_ids_are_left_with_a_notice(self, values):
+        im, gr = self._in_step(), self._synced(*values)
+        events = run_scan(im, gr, apply=True)
+        assert [(e.action, e.detail) for e in items(events)] == [
+            ("skipped", f"2 Object IDs ({', '.join(values)}) for Gramps ID BBBBBB; left as they are")]
+        assert gr.updated == [] and object_ids(gr.media["BBBBBB"]) == list(values)
+        assert summary_of(events).data["errors"] == 0
+
+    def test_a_differing_object_id_survives_a_repointed_file(self):
+        im = FakeImmich(assets={"a1": titled(asset("a1", "new.jpg"))})
+        gr = self._synced("K7MPQR")
+        events = run_scan(im, gr, apply=True)
+        assert [e.action for e in items(events)] == ["skipped", "updated"]
+        assert set(actions(events, "updated")[0].data["cols"]) == {"file"}
+        media = gr.media["BBBBBB"]
+        assert media["path"] == "immich/new.jpg" and object_ids(media) == ["K7MPQR"]
+        assert summary_of(events).data["attributes_updated"] == 0
+
+    def test_a_blank_object_id_is_filled_not_doubled(self):
+        im, gr = self._in_step(), self._synced("")
+        run_scan(im, gr, apply=True)
+        assert object_ids(gr.media["BBBBBB"]) == ["BBBBBB"]
+
+    def test_adding_never_replaces_one_already_there(self):
+        media = {"gramps_id": "BBBBBB", "attribute_list": [sync_immich._attr("Object ID", "K7MPQR")]}
+        codes.add_object_id(media)
+        assert object_ids(media) == ["K7MPQR"]
+
+    @pytest.mark.parametrize("before,after", [((), ["BBBBBB"]), (("BBBBBB",), ["BBBBBB"]),
+                                              (("K7MPQR",), ["K7MPQR"])])
+    def test_the_link_repair_never_replaces_the_object_id(self, before, after):
+        stacks = [{"id": "s1", "primaryAssetId": "new1", "assets": [{"id": "new1"}, {"id": "old1"}]}]
+        im = FakeImmich(assets={"new1": titled(asset("new1")), "old1": asset("old1")}, stacks=stacks)
+        gr = self._synced(*before, aid="old1",
+                          attrs=[{"type": "Immich URL", "value": "https://i.example/photos/old1"}])
+        events = run_scan(im, gr, apply=True, cfg=URL_CFG)
+        media = gr.media["BBBBBB"]
+        attrs = [(a["type"], a["value"]) for a in media["attribute_list"]]
+        assert ("Immich ID", "new1") in attrs and ("Immich URL", "https://i.example/photos/new1") in attrs
+        assert object_ids(media) == after and len(gr.updated) == 1
+        s = summary_of(events).data
+        assert (s["links_updated"], s["attributes_updated"], s["errors"]) == (1, 0 if before else 1, 0)
+
+    def test_the_stack_main_repoint_adds_the_object_id_alongside(self):
+        stacks = [{"id": "s1", "primaryAssetId": "new1", "assets": [{"id": "new1"}, {"id": "old1"}]}]
+        im = FakeImmich(assets={"new1": titled(asset("new1", "new.jpg")), "old1": asset("old1", "old.jpg")},
+                        stacks=stacks, tagged={"new1"})
+        gr = self._synced(aid="old1")
+        preview = run_scan(im, gr)
+        assert set(actions(preview, "would_update")[0].data["cols"]) == {"file", "link", "Object ID"}
+        run_scan(im, gr, apply=True)
+        assert gr.created == [] and object_ids(gr.media["BBBBBB"]) == ["BBBBBB"]
+
+    def test_a_merged_media_keeps_its_merge_record(self):
+        merged = [{"type": "Merged Gramps ID", "value": "CCCCCC"}]
+        im, gr = self._in_step(), self._synced(attrs=merged)
+        run_scan(im, gr, apply=True)
+        media = gr.media["BBBBBB"]
+        assert [a["value"] for a in media["attribute_list"] if a["type"] == "Merged Gramps ID"] == ["CCCCCC"]
+        assert object_ids(media) == ["BBBBBB"]
+        assert items(run_scan(im, gr, apply=True)) == []
+
+    def test_a_photo_in_two_accounts_gets_one_object_id(self):
+        owned = {**titled(asset("a1")), "ownerId": "user-b"}
+        fh = FakeImmich(assets={"a1": dict(owned)}, me_id="user-a")
+        peter = FakeImmich(assets={"a1": dict(owned)}, me_id="user-b")
+        gr = self._synced()
+        events = run_scan(fh, gr, apply=True, partner=peter)
+        assert len(gr.updated) == 1 and object_ids(gr.media["BBBBBB"]) == ["BBBBBB"]
+        assert summary_of(events).data["attributes_updated"] == 1
+
+    def test_the_single_photo_sync_adds_it_and_the_resume_leaves_the_media(self):
+        im, gr = self._in_step(), self._synced()
+        self._one(gr, im, update=False)
+        assert gr.updated == []
+        events = self._one(gr, im)
+        assert summary_of(events).data["updated"] == {"Object ID": "new"}
+        assert object_ids(gr.media["BBBBBB"]) == ["BBBBBB"]
+        assert summary_of(self._one(gr, im)).data["updated"] == {} and len(gr.updated) == 1
+
+    def test_the_single_photo_sync_passes_the_notice_on(self):
+        im, gr = self._in_step(), self._synced("K7MPQR")
+        events = self._one(gr, im)
+        assert [e.detail for e in actions(events, "skipped")] == [
+            "already in Gramps", "Object ID K7MPQR differs from Gramps ID BBBBBB; left as it is"]
+        assert gr.updated == [] and summary_of(events).data["errors"] == 0
 
 
 class TestImmichConfig:
@@ -1489,7 +1687,8 @@ def in_step(*extra_attrs):
     mint("BBBBBB", "a1")
     im = FakeImmich(assets={"a1": titled(asset("a1", "img.jpg"))}, tagged=set())
     gr = FakeGramps({"BBBBBB": {"gramps_id": "BBBBBB", "handle": "h1", "desc": "t", "path": "immich/img.jpg",
-                                "attribute_list": [{"type": "Immich ID", "value": "a1"}, *extra_attrs]}})
+                                "attribute_list": [{"type": "Immich ID", "value": "a1"},
+                                                   {"type": "Object ID", "value": "BBBBBB"}, *extra_attrs]}})
     return im, gr
 
 
@@ -1504,13 +1703,13 @@ class TestLinkAttributes:
         events = run_scan(im, gr, cfg=LINK_CFG)
         assert [u.data["cols"] for u in actions(events, "would_update")] == [
             {"Origin URL": "new", "Local URL": "new"}]
-        assert gr.updated == [] and attrs_of(gr.media["BBBBBB"]) == [("Immich ID", "a1")]
+        assert gr.updated == [] and attrs_of(gr.media["BBBBBB"]) == [("Immich ID", "a1"), ("Object ID", "BBBBBB")]
 
     def test_apply_writes_them_and_a_rerun_is_in_sync(self):
         im, gr = in_step()
         events = run_scan(im, gr, apply=True, cfg=LINK_CFG)
         assert attrs_of(gr.media["BBBBBB"]) == [
-            ("Immich ID", "a1"), ("Origin URL", "https://id.example/BBBBBB?to=origin"),
+            ("Immich ID", "a1"), ("Object ID", "BBBBBB"), ("Origin URL", "https://id.example/BBBBBB?to=origin"),
             ("Local URL", "http://box.local/origin/BBBBBB")]
         assert [u.data["cols"] for u in actions(events, "updated")] == [
             {"Origin URL": "new", "Local URL": "new"}]
@@ -1526,7 +1725,7 @@ class TestLinkAttributes:
         assert [u.data["cols"] for u in actions(events, "updated")] == [
             {"Origin URL": "new", "Local URL": "changed"}]
         assert attrs_of(gr.media["BBBBBB"]) == [
-            ("Immich ID", "a1"), ("Local URL", "http://box.local/origin/BBBBBB"),
+            ("Immich ID", "a1"), ("Object ID", "BBBBBB"), ("Local URL", "http://box.local/origin/BBBBBB"),
             ("Grund slideshow number", "36"), ("Origin URL", "https://id.example/BBBBBB?to=origin")]
 
     def test_a_photo_created_this_run_gets_its_links(self):
@@ -1536,7 +1735,7 @@ class TestLinkAttributes:
         (media,) = gr.created
         gid = media["gramps_id"]
         assert attrs_of(media) == [
-            ("Immich ID", "a1"), ("Origin URL", f"https://id.example/{gid}?to=origin"),
+            ("Immich ID", "a1"), ("Object ID", gid), ("Origin URL", f"https://id.example/{gid}?to=origin"),
             ("Local URL", f"http://box.local/origin/{gid}")]
 
     def test_a_listed_link_goes_only_to_the_listed_ids_and_the_list_is_read_once(self, web):
@@ -1547,15 +1746,17 @@ class TestLinkAttributes:
                         tagged=set())
         gr = FakeGramps({
             "BBBBBB": {"gramps_id": "BBBBBB", "handle": "h1", "desc": "t", "path": "immich/one.jpg",
-                       "attribute_list": [{"type": "Immich ID", "value": "a1"}]},
+                       "attribute_list": [{"type": "Immich ID", "value": "a1"},
+                                          {"type": "Object ID", "value": "BBBBBB"}]},
             "CCCCCC": {"gramps_id": "CCCCCC", "handle": "h2", "desc": "t", "path": "immich/two.jpg",
-                       "attribute_list": [{"type": "Immich ID", "value": "a2"}]}})
+                       "attribute_list": [{"type": "Immich ID", "value": "a2"},
+                                          {"type": "Object ID", "value": "CCCCCC"}]}})
         run_scan(im, gr, apply=True, cfg=with_backup(web.url + "/backup/"))
         assert attrs_of(gr.media["BBBBBB"]) == [
-            ("Immich ID", "a1"), ("Origin URL", "https://id.example/BBBBBB?to=origin"),
+            ("Immich ID", "a1"), ("Object ID", "BBBBBB"), ("Origin URL", "https://id.example/BBBBBB?to=origin"),
             ("Backup URL", "http://box.local/backup/BBBBBB")]
         assert attrs_of(gr.media["CCCCCC"]) == [
-            ("Immich ID", "a2"), ("Origin URL", "https://id.example/CCCCCC?to=origin")]
+            ("Immich ID", "a2"), ("Object ID", "CCCCCC"), ("Origin URL", "https://id.example/CCCCCC?to=origin")]
         assert web.hits == ["/backup/"]
 
     def test_a_list_that_cannot_be_read_is_reported_and_its_link_left_alone(self, web):
@@ -1584,5 +1785,5 @@ class TestLinkAttributes:
                 gr, [im], with_backup(web.url + "/backup/"), "a1", gramps_id="TYPED2")]
         asyncio.run(go())
         assert attrs_of(gr.media["TYPED2"]) == [
-            ("Immich ID", "a1"), ("Origin URL", "https://id.example/TYPED2?to=origin")]
+            ("Immich ID", "a1"), ("Object ID", "TYPED2"), ("Origin URL", "https://id.example/TYPED2?to=origin")]
         assert web.hits == []

@@ -438,6 +438,7 @@ async def sync_one_asset(
             "change": int(datetime.now(timezone.utc).timestamp()),
             "attribute_list": [_attr("Immich ID", asset_id)]
             + ([_attr("Immich URL", f"{cfg.public_url}/photos/{asset_id}")] if cfg.public_url else [])
+            + [_attr(codes.OBJECT_ATTR, gid)]
             + [_attr(name, url) for name, url in links.wanted(cfg.link_attributes, gid).items()],
         }
 
@@ -743,6 +744,8 @@ def update_plan(asset: dict, media: dict, cfg: SyncImmichConfig,
                    if a.get("type") == "Immich ID"), None)
     if aid and linked != aid:
         cols["link"] = f"{linked or '(none)'} → {aid}"
+    if media.get("gramps_id") and not codes.object_ids(media):
+        cols[codes.OBJECT_ATTR] = "new"
     return cols
 
 
@@ -795,6 +798,11 @@ async def update_synced(
                             title=wanted_title(asset),
                             detail=f"the register points at {gid}, which is not in Gramps")
             return
+    notice = codes.object_id_notice(media)
+    if notice and (not apply or selected is None or f"media:{asset_id}" in selected):
+        yield SyncEvent(kind="item", entity="media", action="skipped",
+                        source_id=asset_id, gramps_id=gid,
+                        title=media.get("desc"), detail=notice)
     try:
         preview = await preview_of(accounts, asset, cfg)
         cols = update_plan(asset, media, cfg, preview)
@@ -842,6 +850,8 @@ async def update_synced(
             _set_attr(media, "Immich ID", asset_id)
             if cfg.public_url:
                 _set_attr(media, "Immich URL", f"{cfg.public_url}/photos/{asset_id}")
+        if codes.OBJECT_ATTR in cols:
+            codes.add_object_id(media)
         mirror_attributes(media, wanted_links)
         try:
             await gramps.update_media(media["handle"], media)
@@ -851,6 +861,8 @@ async def update_synced(
                             source_id=asset_id, gramps_id=gid,
                             title=media.get("desc"), detail=str(exc)[:200])
             return
+        if codes.OBJECT_ATTR in cols:
+            counts["attributes_updated"] += 1
         counts["attributes_updated"] += len(link_cols)
         if "file" in cols:
             counts["versions_updated"] += 1

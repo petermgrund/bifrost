@@ -9,9 +9,9 @@ import pytest
 
 from bifrost.core.clients.gramps import GrampsClient
 from bifrost.core.clients.paperless import PaperlessClient
-from bifrost.core.config import (ConfigError, LinkAttribute, SyncPaperlessConfig, load_config,
+from bifrost.core.config import (SYNC_ATTRIBUTES, ConfigError, LinkAttribute, SyncPaperlessConfig, load_config,
                                  parse_attribute_fields)
-from bifrost.modules import sync_paperless
+from bifrost.modules import codes, sync_paperless
 from bifrost.modules.sync_paperless import attribute_changes, attribute_value, mirror_attributes
 
 FIELDS = ((11, "Record URL"), (18, "Record URL access"), (21, "Date meaning"))
@@ -131,6 +131,10 @@ class TestConfig:
         '    attribute_fields:\n      11: "Paperless ID"\n',
         '    gramps_id_field: 12\n    attribute_fields:\n      12: "Gramps ID"\n',
         '    gramps_id_field: Gramps ID\n    attribute_fields:\n      gramps id: "Code"\n',
+        '    attribute_fields:\n      11: "Object ID"\n',
+        '    attribute_fields:\n      11: "Local URL"\n',
+        '    local_url_field: 32\n    attribute_fields:\n      32: "Gramps link"\n',
+        '    local_url_field: Local URL\n    attribute_fields:\n      local url: "Gramps link"\n',
     ])
     def test_refusals(self, tmp_path, block):
         with pytest.raises(ConfigError):
@@ -138,6 +142,18 @@ class TestConfig:
 
     def test_parse_normalizes_whitespace(self):
         assert parse_attribute_fields({"attribute_fields": {"9": "  Record   URL "}}) == ((9, "Record URL"),)
+
+    @pytest.mark.parametrize("name", [codes.OBJECT_ATTR, codes.LOCAL_URL_ATTR])
+    def test_the_object_id_and_local_url_attributes_are_the_syncs_own(self, name):
+        assert name in SYNC_ATTRIBUTES and name not in codes.SOURCE_ATTRS
+        with pytest.raises(ConfigError, match="written by the sync itself"):
+            parse_attribute_fields({"attribute_fields": {11: name}})
+        assert codes.sources_of({"attribute_list": [_attr(name, "B7DGTK")]}) == []
+
+    def test_the_local_url_field_is_not_one_to_mirror(self):
+        with pytest.raises(ConfigError, match="field 32 is a key field"):
+            parse_attribute_fields({"local_url_field": "32", "attribute_fields": {32: "Gramps link"}})
+        assert parse_attribute_fields({"attribute_fields": {32: "Gramps link"}}) == ((32, "Gramps link"),)
 
 
 # ---- the sync
@@ -203,7 +219,7 @@ def synced(gramps, fields, extra_attrs=()):
         "gramps_id": "DOC111", "handle": "h1", "desc": "Letter", "path": "paperless/0000001.pdf",
         "mime": "application/pdf", "checksum": "md5-h1",
         "attribute_list": [_attr("Paperless URL", "http://p/documents/1/details"), _attr("Paperless ID", "1"),
-                           *extra_attrs]}
+                           _attr("Object ID", "DOC111"), *extra_attrs]}
     return {"id": 1, "title": "Letter", "tags": [1],
             "custom_fields": [{"field": 12, "value": "DOC111"}, {"field": 14, "value": "/media/DOC111"},
                               *({"field": f, "value": v} for f, v in fields)]}
@@ -236,7 +252,7 @@ class TestSync:
         assert ev.action == "would_update"
         assert ev.data["cols"] == {"Record URL": "new", "Record URL access": "new", "Date meaning": "new"}
         assert summary(events)["attributes_updated"] == 3
-        assert gramps.updates == 0 and len(gramps.media["DOC111"]["attribute_list"]) == 2
+        assert gramps.updates == 0 and len(gramps.media["DOC111"]["attribute_list"]) == 3
 
     def test_apply_writes_them_after_the_keys_and_a_rerun_is_in_sync(self):
         gramps = Gramps()
@@ -245,7 +261,7 @@ class TestSync:
         (ev,) = media_events(events)
         assert ev.action == "updated"
         assert types_of(gramps.media["DOC111"]) == [
-            ("Paperless URL", "http://p/documents/1/details"), ("Paperless ID", "1"),
+            ("Paperless URL", "http://p/documents/1/details"), ("Paperless ID", "1"), ("Object ID", "DOC111"),
             ("Record URL", "https://example.org/record"), ("Record URL access", "Paywall"),
             ("Date meaning", "Publication")]
         again = run(paperless, gramps, apply=True)
@@ -262,7 +278,7 @@ class TestSync:
         (ev,) = media_events(events)
         assert ev.data["cols"] == {"Record URL": "changed", "Record URL access": "removed"}
         assert types_of(gramps.media["DOC111"]) == [
-            ("Paperless URL", "http://p/documents/1/details"), ("Paperless ID", "1"),
+            ("Paperless URL", "http://p/documents/1/details"), ("Paperless ID", "1"), ("Object ID", "DOC111"),
             ("Record URL", "https://example.org/v2"), ("Date meaning", "Publication")]
 
     def test_an_edit_made_in_gramps_is_overwritten(self):
@@ -290,10 +306,11 @@ class TestSync:
                "custom_fields": [{"field": f, "value": v} for f, v in FILLED]}
         events = run(Paperless([doc]), gramps, apply=True)
         created = next(e for e in events if e.action == "created")
-        assert created.data["cols"] == {"Record URL": "new", "Record URL access": "new", "Date meaning": "new"}
+        assert created.data["cols"] == {"Object ID": "new", "Record URL": "new", "Record URL access": "new",
+                                        "Date meaning": "new"}
         (media,) = gramps.media.values()
         assert [t for t, _ in types_of(media)] == [
-            "Paperless URL", "Paperless ID", "Record URL", "Record URL access", "Date meaning"]
+            "Paperless URL", "Paperless ID", "Object ID", "Record URL", "Record URL access", "Date meaning"]
         preview = run(Paperless([doc]), gramps, apply=False)
         assert media_events(preview) == []
 
@@ -323,7 +340,7 @@ ORIGIN = LinkAttribute("Origin URL", "https://id.example/{id}?to=origin")
 LOCAL = LinkAttribute("Local URL", "http://box.local/origin/{id}")
 LINKED = SyncPaperlessConfig(sync_tags=("sync",), gramps_id_field_id=12, gramps_url_field_id=14,
                              link_attributes=(ORIGIN, LOCAL))
-KEYS = [("Paperless URL", "http://p/documents/1/details"), ("Paperless ID", "1")]
+KEYS = [("Paperless URL", "http://p/documents/1/details"), ("Paperless ID", "1"), ("Object ID", "DOC111")]
 
 
 def with_backup(ids_url):
@@ -378,8 +395,8 @@ class TestLinkAttributes:
         doc = {"id": 3, "title": "New", "tags": [1], "custom_fields": [{"field": 12, "value": "PPRK22"}]}
         events = run(Paperless([doc]), gramps, apply=True, cfg=LINKED)
         created = next(e for e in events if e.action == "created")
-        assert created.data["cols"] == {"Origin URL": "new", "Local URL": "new"}
-        assert types_of(gramps.media["PPRK22"])[2:] == [
+        assert created.data["cols"] == {"Object ID": "new", "Origin URL": "new", "Local URL": "new"}
+        assert types_of(gramps.media["PPRK22"])[3:] == [
             ("Origin URL", "https://id.example/PPRK22?to=origin"),
             ("Local URL", "http://box.local/origin/PPRK22")]
         assert media_events(run(Paperless([doc]), gramps, apply=False, cfg=LINKED)) == []
@@ -392,7 +409,7 @@ class TestLinkAttributes:
         doc = {"id": 4, "title": "Typed by hand", "tags": [1], "custom_fields": [{"field": 12, "value": "HAND22"}]}
         run(Paperless([doc]), gramps, apply=True, cfg=LINKED)
         assert types_of(gramps.media["HAND22"]) == [
-            ("Paperless URL", "/documents/4/details"), ("Paperless ID", "4"),
+            ("Paperless URL", "/documents/4/details"), ("Paperless ID", "4"), ("Object ID", "HAND22"),
             ("Origin URL", "https://id.example/HAND22?to=origin"),
             ("Local URL", "http://box.local/origin/HAND22")]
 
@@ -402,13 +419,14 @@ class TestLinkAttributes:
         other = {"id": 2, "title": "Other", "tags": [1], "custom_fields": [{"field": 12, "value": "OTHER2"}]}
         gramps.media["OTHER2"] = {"gramps_id": "OTHER2", "handle": "h2", "desc": "Other",
                                   "path": "paperless/0000002.pdf", "mime": "application/pdf",
-                                  "checksum": "md5-h2", "attribute_list": [_attr("Paperless ID", "2")]}
+                                  "checksum": "md5-h2",
+                                  "attribute_list": [_attr("Paperless ID", "2"), _attr("Object ID", "OTHER2")]}
         run(Paperless([synced(gramps, ()), other]), gramps, apply=True, cfg=with_backup(web.url + "/backup/"))
         assert types_of(gramps.media["DOC111"]) == [
             *KEYS, ("Origin URL", "https://id.example/DOC111?to=origin"),
             ("Backup URL", "http://box.local/backup/DOC111")]
         assert types_of(gramps.media["OTHER2"]) == [
-            ("Paperless ID", "2"), ("Origin URL", "https://id.example/OTHER2?to=origin")]
+            ("Paperless ID", "2"), ("Object ID", "OTHER2"), ("Origin URL", "https://id.example/OTHER2?to=origin")]
         assert web.hits == ["/backup/"]
 
     def test_a_list_that_cannot_be_read_is_reported_and_its_link_left_alone(self, web):

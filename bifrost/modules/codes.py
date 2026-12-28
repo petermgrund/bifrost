@@ -8,6 +8,8 @@ from ..core import dates, ids
 
 SOURCE_ATTRS = {"Immich ID": "immich", "Paperless ID": "paperless"}
 MERGED_ATTR = "Merged Gramps ID"
+OBJECT_ATTR = "Object ID"
+LOCAL_URL_ATTR = "Local URL"
 
 
 class CodeError(Exception):
@@ -76,6 +78,33 @@ def merged_ids(media: dict) -> list[str]:
     """The Gramps IDs of the media objects merged into this one"""
     return [a["value"] for a in media.get("attribute_list") or []
             if a.get("type") == MERGED_ATTR and a.get("value")]
+
+
+def object_ids(media: dict) -> list[str]:
+    return [a["value"].strip() for a in media.get("attribute_list") or []
+            if a.get("type") == OBJECT_ATTR and (a.get("value") or "").strip()]
+
+
+def add_object_id(media: dict) -> None:
+    if object_ids(media):
+        return
+    attrs = media["attribute_list"] = media.get("attribute_list") or []
+    blank = next((a for a in attrs if a.get("type") == OBJECT_ATTR), None)
+    if blank is None:
+        attrs.append({"_class": "Attribute", "type": OBJECT_ATTR, "value": media["gramps_id"],
+                      "private": False, "citation_list": [], "note_list": []})
+    else:
+        blank["value"] = media["gramps_id"]
+
+
+def object_id_notice(media: dict) -> str | None:
+    gid = media.get("gramps_id") or ""
+    found = object_ids(media)
+    if len(found) > 1:
+        return f"{len(found)} Object IDs ({', '.join(found)}) for Gramps ID {gid}; left as they are"
+    if found and normalize(found[0]) != normalize(gid):
+        return f"Object ID {found[0]} differs from Gramps ID {gid}; left as it is"
+    return None
 
 
 def _row(media: dict, urls: Urls, documents: set[str] | None) -> dict:

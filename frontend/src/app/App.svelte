@@ -1,6 +1,6 @@
 <script>
   import { Alert, AppShell, AppShellHeader, Button, Heading, IconButton, LoadingSpinner, TooltipProvider } from '@immich/ui';
-  import { mdiCogOutline, mdiFaceManOutline, mdiPlus, mdiTextRecognition, mdiWeatherNight, mdiWeatherSunny } from '@mdi/js';
+  import { mdiAccountSyncOutline, mdiCogOutline, mdiFaceManOutline, mdiPlus, mdiTextRecognition, mdiWeatherNight, mdiWeatherSunny } from '@mdi/js';
   import BifrostMark from './components/BifrostMark.svelte';
   import CodeDialog from './components/CodeDialog.svelte';
   import Connections from './components/Connections.svelte';
@@ -72,13 +72,22 @@
               onOpen={(m) => (editorId = m.immich[0].id)}
               onCode={(m) => (coded = m)}
             >
-              {#snippet actions()}
+              {#snippet actions({ running, run })}
                 <Button
                   size="small"
                   variant="outline"
                   color="secondary"
                   leadingIcon={mdiFaceManOutline}
                   onclick={() => (panel = 'faces')}>Faces</Button
+                >
+                <Button
+                  size="small"
+                  variant="outline"
+                  color="secondary"
+                  leadingIcon={mdiAccountSyncOutline}
+                  disabled={running}
+                  onclick={() => run({ path: '/sync/api/immich/faces', job: 'sync.faces', busy: 'Syncing faces', idle: 'No new faces' })}
+                  >Sync faces</Button
                 >
                 <Button size="small" variant="outline" color="secondary" leadingIcon={mdiPlus} onclick={() => (panel = 'picker')}>
                   Add

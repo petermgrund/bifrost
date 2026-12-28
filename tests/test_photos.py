@@ -29,7 +29,8 @@ def place(gid="P0001", name="Chisago Lake", holding=()):
 
 def media(gid="ABC123", handle="h1", desc="T", **extra):
     m = {"gramps_id": gid, "handle": handle, "desc": desc, "path": "immich/img.jpg", "change": 100,
-         "attribute_list": [sync_immich._attr("Immich ID", "a1")], "note_list": []}
+         "attribute_list": [sync_immich._attr("Immich ID", "a1"), sync_immich._attr("Object ID", gid)],
+         "note_list": []}
     m.update(extra)
     return m
 
@@ -146,15 +147,18 @@ class TestSave:
         assert saved["desc"] == "Farm, 1923"
         assert saved["date"] == gdate(0, 6, 1923, modifier=3, quality=1)
         assert [(a["type"], a["value"]) for a in saved["attribute_list"]] == [
-            ("Immich ID", "a1"), ("Source URL", "https://example.org/box-3"), ("Source URL", "https://example.org/other")]
+            ("Immich ID", "a1"), ("Object ID", "ABC123"),
+            ("Source URL", "https://example.org/box-3"), ("Source URL", "https://example.org/other")]
         new_note = next(n for h, n in gr.notes.items() if h != "n-other")
         assert new_note["type"] == "Media Note" and new_note["text"]["string"] == "Scanned from the album"
         assert saved["note_list"] == ["n-other", new_note["handle"]]
         assert gr.places[0]["media_list"][0]["ref"] == "h1"
-        assert im.updated_assets == [("a1", {"description": "Farm, 1923"})]
+        assert im.updated_assets == [("a1", {"description": "Farm, 1923"}),
+                                     ("a1", {"dateTimeOriginal": "1923-06-01T12:00:00-06:00"})]
         assert im.upserted == [] and im.bulk_tagged == []
         summary = summary_of(events).data
         assert summary["created"] is False and summary["warning"] is None
+        assert summary["immich_date"] == "1923-06-01"
         assert set(summary["changed"]) == {"title", "date", "links"} and summary["note"] == "created"
         assert summary["place"] == "Chisago Lake"
         rec = load(gr, im, "a1", {"P0001": {"name": "Chisago Lake", "hierarchy": ["Chisago Lake", "Minnesota"]}})
@@ -187,7 +191,8 @@ class TestSave:
         assert [n["text"]["string"] for n in gr.notes.values()] == ["n"]
         assert im.upserted == [f"ID/{gid}"]
         assert im.metadata["a1"]["bifrost"] == {"gramps_id": gid, "gramps_url": f"https://gramps.example/media/{gid}"}
-        assert im.updated_assets == [("a1", {"description": "Farm, 1923"})]
+        assert im.updated_assets == [("a1", {"description": "Farm, 1923"}),
+                                     ("a1", {"dateTimeOriginal": "1923-01-01T12:00:00-06:00"})]
         assert [e.action for e in events if e.entity == "media"][0] == "created"
         assert summary_of(events).data["created"] is True
         rec = load(gr, im, "a1")
@@ -287,6 +292,65 @@ class TestSave:
         im = FakeImmich(assets={"c1": a})
         with pytest.raises(SyncError, match="stack variant"):
             save(FakeGramps(), im, "c1", {"title": "x"})
+
+
+class TestImmichDate:
+    def _world(self, when="2021-05-20T15:44:42Z", **media_extra):
+        mint("ABC123", "a1")
+        a = tagged("a1", "ID/ABC123", desc="T", when=when)
+        return FakeImmich(assets={"a1": a}), FakeGramps({"ABC123": media(**media_extra)})
+
+    @pytest.mark.parametrize("date,day", [
+        ({"value": "1940-05-03"}, "1940-05-03"),
+        ({"value": "1940-05"}, "1940-05-01"),
+        ({"value": "1940", "modifier": "about"}, "1940-01-01"),
+        ({"value": "1940", "modifier": "before"}, "1940-01-01"),
+        ({"value": "1945", "modifier": "decade"}, "1940-01-01"),
+        ({"value": "1945", "modifier": "span", "minus": 2, "plus": 3}, "1943-01-01"),
+    ])
+    def test_a_saved_date_goes_to_immich_at_noon_central(self, date, day):
+        im, gr = self._world()
+        events = save(gr, im, "a1", {"title": "T", "date": date, "change": 100})
+        assert im.updated_assets == [("a1", {"dateTimeOriginal": f"{day}T12:00:00-06:00"})]
+        assert summary_of(events).data["immich_date"] == day
+        assert load(gr, im, "a1")["immich_date"] == ""
+
+    def test_a_photo_already_on_that_day_keeps_its_time(self):
+        im, gr = self._world(when="1940-05-03T09:15:00Z")
+        events = save(gr, im, "a1", {"title": "T", "date": {"value": "1940-05-03"}, "change": 100})
+        assert im.updated_assets == [] and summary_of(events).data["immich_date"] is None
+
+    def test_an_unchanged_date_still_reaches_immich(self):
+        im, gr = self._world(date=gdate(0, 0, 1940, modifier=3))
+        save(gr, im, "a1", {"title": "T", "date": {"value": "1940", "modifier": "about"}, "change": 100})
+        assert gr.updated == []
+        assert im.updated_assets == [("a1", {"dateTimeOriginal": "1940-01-01T12:00:00-06:00"})]
+
+    def test_no_date_or_a_date_held_by_gramps_leaves_immich_alone(self):
+        for held in ({}, {"date": gdate(0, 0, 0, modifier=6, text="around the war")}):
+            im, gr = self._world(**held)
+            save(gr, im, "a1", {"title": "T2", "change": 100})
+            assert im.updated_assets == [("a1", {"description": "T2"})]
+            assert load(gr, im, "a1")["immich_date"] == "2021-05-20"
+
+    def test_a_refused_date_is_a_warning_and_the_save_stands(self):
+        im, gr = self._world()
+
+        async def refuse(asset_id, **fields):
+            raise ImmichError(400, "no")
+
+        im.update_asset = refuse
+        events = save(gr, im, "a1", {"title": "T", "date": {"value": "1940"}, "change": 100})
+        summary = summary_of(events).data
+        assert gr.media["ABC123"]["date"] == gdate(0, 0, 1940)
+        assert summary["immich_date"] is None and summary["warning"] == "Immich date not updated: no"
+
+    def test_the_editor_offers_immichs_date_unless_it_is_the_gramps_one(self):
+        im, gr = self._world(when="1940-01-01T12:00:00Z", date=gdate(0, 0, 1940, modifier=3))
+        assert load(gr, im, "a1")["immich_date"] == ""
+        im.assets["a1"]["localDateTime"] = "2021-05-20T15:44:42Z"
+        assert load(gr, im, "a1")["immich_date"] == "2021-05-20"
+        assert load(FakeGramps(), FakeImmich(assets={"a1": tagged("a1")}), "a1")["immich_date"] == "1923-06-15"
 
 
 class TestPlaces:
@@ -415,6 +479,16 @@ class TestPendingSync:
                                                         "imageWidth": 100, "imageHeight": 100}]})
         gr = FakeGramps({"ABC123": media()}, people={"h-ed": linked("h-ed", "uuid-ed")})
         assert self.pending(im, gr) == ["faces", "file"]
+
+    def test_a_missing_object_id_is_pending_and_a_save_adds_it(self):
+        mint("ABC123", "a1")
+        im = FakeImmich(assets={"a1": tagged("a1", "ID/ABC123", desc="T")})
+        gr = FakeGramps({"ABC123": media(attribute_list=[sync_immich._attr("Immich ID", "a1")])})
+        assert self.pending(im, gr) == ["Object ID"]
+        save(gr, im, "a1", {"title": "T", "change": 100})
+        assert [(a["type"], a["value"]) for a in gr.media["ABC123"]["attribute_list"]] == [
+            ("Immich ID", "a1"), ("Object ID", "ABC123")]
+        assert self.pending(im, gr) == [] and len(gr.updated) == 1
 
     def test_a_photo_outside_gramps_has_nothing_pending(self):
         im = FakeImmich(assets={"a1": tagged("a1", "Sync/Gramps")})
@@ -614,6 +688,37 @@ class TestVersions:
         assert "description" not in im.assets["u1"]["exifInfo"]
         assert sorted(t["value"] for t in im.assets["u1"]["tags"]) == ["ID/ABC123", "Sync/Date", "Sync/Gramps"]
 
+    def test_an_upload_is_named_edited_and_the_photo_original(self):
+        im = VersionsImmich(assets={"a1": self._primary()})
+        im.metadata["a1"] = {"bifrost": {"gramps_id": "ABC123"}}
+        _new_id, rec = run(photos.upload_version(FakeGramps(), [im], CFG, "a1", "edit.jpg",
+                                                 io.BytesIO(b"jpg"), "2026-09-22T10:00:00Z"))
+        assert [(m["asset_id"], m["label"]) for m in rec["versions"]["members"]] == [
+            ("a1", "Original"), ("u1", "Edited")]
+        assert im.metadata["a1"]["bifrost"] == {"gramps_id": "ABC123", "version_label": "Original"}
+        assert im.metadata["u1"]["bifrost"] == {"gramps_id": "ABC123", "version_label": "Edited"}
+
+    def test_upload_names_keep_the_labels_already_there(self):
+        a = self._primary()
+        v = tagged("v1")
+        v.update({"width": 1000, "height": 800, "ownerId": "me-1"})
+        im = VersionsImmich(assets={"a1": a, "v1": v})
+        stacked(im, "a1", "v1")
+        im.metadata["a1"] = {"bifrost": {"version_label": "1923 print"}}
+        im.metadata["v1"] = {"bifrost": {"version_label": "edited"}}
+        _new_id, rec = run(photos.upload_version(FakeGramps(), [im], CFG, "a1", "edit.jpg",
+                                                 io.BytesIO(b"jpg"), "2026-09-22T10:00:00Z"))
+        assert [(m["asset_id"], m["label"]) for m in rec["versions"]["members"]] == [
+            ("a1", "1923 print"), ("v1", "edited"), ("u1", "Edited 2")]
+
+    def test_a_picked_version_gets_no_name(self):
+        a = self._primary()
+        n = tagged("n1")
+        n.update({"width": 1000, "height": 800, "ownerId": "me-1"})
+        im = VersionsImmich(assets={"a1": a, "n1": n})
+        rec = run(photos.add_version(FakeGramps(), [im], CFG, "a1", "n1"))
+        assert [m["label"] for m in rec["versions"]["members"]] == ["", ""]
+
     def test_add_version_refuses_stacked_foreign_or_self(self):
         a = self._primary()
         other = tagged("o1")
@@ -661,7 +766,8 @@ class TestVersions:
                             faces={"a1": [face("uuid-ed", 100, 100, 300, 300)],
                                    "v1": [face(None, 200, 200, 600, 600, w=2000, h=1600, fid="d1")]})
         media = {"gramps_id": "ABC123", "handle": "h1", "desc": "The farm, 1923", "path": "immich/old.jpg",
-                 "mime": "image/jpeg", "attribute_list": [sync_immich._attr("Immich ID", "a1")]}
+                 "mime": "image/jpeg", "attribute_list": [sync_immich._attr("Immich ID", "a1"),
+                                                          sync_immich._attr("Object ID", "ABC123")]}
         gr = FakeGramps({"ABC123": media}, places=[place()],
                         people={"h-ed": linked("h-ed", "uuid-ed", media_list=[
                             {"_class": "MediaRef", "ref": "h1", "rect": [10, 10, 30, 30]}])})
@@ -680,6 +786,18 @@ class TestVersions:
         assert [a["value"] for a in gr.media["ABC123"]["attribute_list"] if a["type"] == "Immich ID"] == ["v1"]
         assert gr.updated_people[-1]["media_list"][0]["rect"] == [7, 9, 33, 41]
         assert summary_of(events).data["errors"] == 0
+
+    def test_promote_gives_the_new_main_the_gramps_date(self):
+        mint("ABC123", "a1")
+        a = self._primary()
+        v = tagged("v1", desc="edit", when="2026-12-27T09:00:00Z")
+        v.update({"width": 1000, "height": 800, "ownerId": "me-1"})
+        im = VersionsImmich(assets={"a1": a, "v1": v})
+        stacked(im, "a1", "v1")
+        gr = FakeGramps({"ABC123": media(date=gdate(0, 0, 1940, modifier=3))})
+        run(photos.promote([im], CFG, gr, "a1", "v1", redraw_faces=False))
+        assert ("v1", {"dateTimeOriginal": "1940-01-01T12:00:00-06:00"}) in im.updated_assets
+        assert a["localDateTime"] == "1923-06-15T12:00:00Z"
 
     def test_suggestions_from_duplicates_and_the_id_tag(self):
         mint("ABC123", "a1")
@@ -707,7 +825,7 @@ class TestRegisterFollowsTheMain:
         im = VersionsImmich(assets={"a1": a, "v1": v},
                             stacks=[{"id": "s1", "primaryAssetId": "a1", "assets": [a, v]}])
         media = {"gramps_id": "ABC123", "handle": "h1", "desc": "T", "path": "immich/img.jpg",
-                 "attribute_list": [sync_immich._attr("Immich ID", "a1")]}
+                 "attribute_list": [sync_immich._attr("Immich ID", "a1"), sync_immich._attr("Object ID", "ABC123")]}
         gr = FakeGramps({"ABC123": media})
 
         async def collect():
@@ -824,7 +942,8 @@ class TestLinks:
         save(gr, im, "a1", {"title": "T", "change": 100,
                                  "links": [" https://example.org/box-3 ", "http://example.org/other"]})
         assert [(x["type"], x["value"]) for x in gr.media["ABC123"]["attribute_list"]] == [
-            ("Immich ID", "a1"), ("Source URL", "https://example.org/box-3"), ("Source URL", "http://example.org/other")]
+            ("Immich ID", "a1"), ("Object ID", "ABC123"),
+            ("Source URL", "https://example.org/box-3"), ("Source URL", "http://example.org/other")]
         rec = load(gr, im, "a1")
         assert [x["url"] for x in rec["links"]] == ["https://example.org/box-3", "http://example.org/other"]
         run(photos.promote([im], CFG, gr, "a1", "v1", redraw_faces=False))

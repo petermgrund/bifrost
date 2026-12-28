@@ -122,3 +122,24 @@ def test_the_ocr_endpoint_transcribes_without_the_full_sync(monkeypatch):
     assert app.state.caches == {}
     app.state.paperless = None
     assert _post(app, "/sync/api/paperless/ocr")[0].status_code == 503
+
+
+def test_the_faces_endpoint_links_faces_without_the_photo_sync(monkeypatch):
+    from bifrost.web.routes import sync as sync_routes
+
+    def full_sync(*args, **kwargs):
+        raise AssertionError("the full sync ran")
+
+    monkeypatch.setattr(check, "sync_immich", SimpleNamespace(sync_assets=full_sync))
+    monkeypatch.setattr(sync_routes, "faces", SimpleNamespace(apply_links=_gen(
+        SyncEvent(kind="progress", detail="Checking faces", data={"done": 0, "total": 2}),
+        SyncEvent(kind="item", entity="face", action="created", source_id="a1"),
+        SyncEvent(kind="item", entity="face", action="failed", source_id="a2", detail="Ed: gone"),
+        SyncEvent(kind="summary", data={"faces_linked": 1, "boxes_added": 0, "errors": 1}))))
+    app = _app()
+    assert _post(app, "/sync/api/immich/faces")[0].status_code == 503
+    app.state.immich_accounts = ["immich"]
+    [resp] = _post(app, "/sync/api/immich/faces")
+    assert resp.json()["summary"] == {"faces_linked": 1, "boxes_added": 0, "errors": 1}
+    assert [(e["source_id"], e["detail"]) for e in resp.json()["events"]] == [("a2", "Ed: gone")]
+    assert app.state.caches == {}

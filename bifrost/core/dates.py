@@ -79,6 +79,18 @@ def dates_equal(a: dict | None, b: dict | None) -> bool:
             and (a.get("quality") or 0) == (b.get("quality") or 0))
 
 
+def anchor_day(d: dict | None) -> str | None:
+    """YYYY-MM-DD of a Gramps date's first day, a missing month or day as 1"""
+    dv = list((d or {}).get("dateval") or [])
+    if (len(dv) < 4 or dv[3] or dv[2] <= 0 or d.get("calendar")
+            or d.get("modifier") == MODIFIERS["textonly"]):
+        return None
+    try:
+        return _date(dv[2], dv[1] or 1, dv[0] or 1).isoformat()
+    except ValueError:
+        return None
+
+
 def parse_date_value(text: str) -> tuple[str, str] | None:
     m = _DATE_RE.match(text or "")
     if not m:

@@ -17,6 +17,7 @@ class GrampsConfig:
     username: str
     password: str
     public_url: str = ""
+    local_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -56,9 +57,12 @@ TRANSLATION_MARKER = "======== ENGLISH TRANSLATION ========"
 class SyncPaperlessConfig:
     sync_tags: tuple[str, ...] = ("sync",)
     public_url: str = ""
+    local_url: str = ""
     gramps_public_url: str = ""
+    gramps_local_url: str = ""
     gramps_id_field_id: int | str = 0
     gramps_url_field_id: int | str = 0
+    local_url_field_id: int | str | None = None
     date_qualifier_field_id: int | str | None = None
     transcription_tag_id: int | str | None = None
     ocr_tag: str = ""
@@ -89,7 +93,7 @@ class Config:
     codes: bool = True
 
 
-SYNC_ATTRIBUTES = frozenset({"Paperless ID", "Paperless URL"})
+SYNC_ATTRIBUTES = frozenset({"Paperless ID", "Paperless URL", "Object ID", "Local URL"})
 
 
 def id_or_name(value) -> int | str | None:
@@ -109,7 +113,7 @@ def parse_attribute_fields(block: dict) -> tuple[tuple[int | str, str], ...]:
         return ()
     if not isinstance(raw, dict):
         raise ConfigError("paperless.attribute_fields must map Paperless fields to attribute names")
-    keys = [k for k in (id_or_name(block.get("gramps_id_field")), id_or_name(block.get("gramps_url_field")))
+    keys = [k for k in (id_or_name(block.get(f)) for f in ("gramps_id_field", "gramps_url_field", "local_url_field"))
             if k is not None]
     out: list[tuple[int | str, str]] = []
     for field, name in raw.items():
@@ -177,13 +181,16 @@ def _immich(im: dict, gramps_public_url: str, codes: bool) -> tuple[ImmichConfig
     )
 
 
-def _paperless(pl: dict, gramps_public_url: str, codes: bool) -> SyncPaperlessConfig:
+def _paperless(pl: dict, gramps_public_url: str, gramps_local_url: str, codes: bool) -> SyncPaperlessConfig:
     return SyncPaperlessConfig(
         sync_tags=tuple(str(t).strip() for t in pl.get("sync_tags") or ("sync",) if str(t).strip()),
         public_url=_url(pl, "public_url"),
+        local_url=_url(pl, "local_url"),
         gramps_public_url=gramps_public_url,
+        gramps_local_url=gramps_local_url,
         gramps_id_field_id=id_or_name(pl.get("gramps_id_field")) or 0,
         gramps_url_field_id=id_or_name(pl.get("gramps_url_field")) or 0,
+        local_url_field_id=id_or_name(pl.get("local_url_field")),
         date_qualifier_field_id=id_or_name(pl.get("date_qualifier_field")),
         transcription_tag_id=id_or_name(pl.get("transcribed_tag")),
         ocr_tag=str(pl.get("ocr_tag") or "").strip(),
@@ -207,18 +214,20 @@ def load_config(path: str | Path | None = None) -> Config:
 
     gramps = _required(raw, "gramps", ["base_url", "username", "password"])
     gramps_public_url = _url(gramps, "public_url")
+    gramps_local_url = _url(gramps, "local_url")
     pl = _required(raw, "paperless", ["base_url", "api_token"]) if raw.get("paperless") else {}
     codes = raw.get("codes") is not False
     immich, sync_immich = _immich(raw.get("immich") or {}, gramps_public_url, codes)
     gem = raw.get("gemini") or {}
     return Config(
         gramps=GrampsConfig(base_url=gramps["base_url"], username=gramps["username"],
-                            password=gramps["password"], public_url=gramps_public_url),
+                            password=gramps["password"], public_url=gramps_public_url,
+                            local_url=gramps_local_url),
         config_path=cfg_path,
         paperless=PaperlessConfig(base_url=pl.get("base_url") or "", api_token=pl.get("api_token") or ""),
         immich=immich,
         sync_immich=sync_immich,
-        sync_paperless=_paperless(pl, gramps_public_url, codes),
+        sync_paperless=_paperless(pl, gramps_public_url, gramps_local_url, codes),
         gemini=GeminiConfig(
             api_key=gem.get("api_key") or "",
             model=gem.get("model") or "gemini-3-flash-preview",

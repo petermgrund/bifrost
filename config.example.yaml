@@ -7,6 +7,7 @@ gramps:
   username: "REPLACE_ME"
   password: "REPLACE_ME"
   public_url: "https://gramps.example.com"
+  local_url: ""                          
 
 immich:
   base_url: "http://immich:2283"
@@ -17,7 +18,7 @@ immich:
   path_mappings:                         # Immich's upload folder -> the same folder inside Gramps' media folder
     - immich_prefix: "/usr/src/app/upload/upload/"
       gramps_prefix: "immich/"
-  previews_prefix: "immich-previews/"    # Immich's thumbs folder inside Gramps' media folder; "" to skip
+  previews_prefix: "immich-previews/"
   sync_tag: "Sync/Gramps"
   id_tag_prefix: "ID"
 
@@ -25,9 +26,11 @@ paperless:
   base_url: "http://paperless:8000"
   api_token: "REPLACE_ME"
   public_url: "https://paperless.example.com"
+  local_url: ""                          # its address on your network for a Local URL attribute in Gramps (optional)
   sync_tags: ["sync"]
   gramps_id_field: "Gramps ID"           # a text custom field id
   gramps_url_field: "Gramps URL"         # a URL custom field id
+  local_url_field: ""                    # a URL custom field for the media's gramps.local_url link (optional)
   webhook_token: ""                      # any secret
   date_qualifier_field: ""               # select custom field (optional)
   attribute_fields: {}                   # optional, custom field: "Gramps attribute name"

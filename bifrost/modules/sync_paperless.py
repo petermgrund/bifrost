@@ -14,7 +14,7 @@ from ..core.clients.gramps import note_obj as build_note_obj
 from ..core.config import SyncPaperlessConfig
 from ..core.dates import MODIFIERS, QUALITIES, dates_equal, format_gramps_date, plain_date
 from ..core.events import SyncEvent, progress
-from . import codes
+from . import codes, links
 
 log = logging.getLogger("bifrost.sync.paperless")
 
@@ -256,9 +256,6 @@ async def sync(
     doc_ids: Iterable[int] | None = None,
     selected: set[str] | None = None,
 ) -> AsyncIterator[SyncEvent]:
-    """Every tagged document (or the given ones) against the Gramps media carrying its Paperless ID:
-    create, version, title, date, mirrored attributes, checksum and transcription notes. A document
-    whose media was deleted in Gramps is released instead of created again"""
     counts = {"created": 0, "skipped": 0, "versions_updated": 0, "titles_updated": 0,
               "dates_updated": 0, "attributes_updated": 0, "tx_created": 0, "tx_updated": 0,
               "links_repaired": 0, "released": 0, "errors": 0}
@@ -342,13 +339,22 @@ async def sync(
 
     local_field = cfg.local_url_field_id if cfg.gramps_local_url else None
 
+    listed_ids: dict[str, set[str]] = {}
+    if cfg.link_attributes and documents:
+        listed_ids, problems = await links.read_lists(cfg.link_attributes)
+        for problem in problems:
+            yield SyncEvent(kind="error", detail=problem)
+
+    def _wanted_links(gid: str | None) -> dict[str, str]:
+        return links.wanted(cfg.link_attributes, gid, listed_ids)
+
     def _date_of(doc: dict) -> dict | None:
         if not q_field:
             return None
         q_val = paperless.custom_field_value(doc, q_field)
         return build_gramps_date(doc, q_options.get(q_val) if q_val else None)
 
-    def _prospective_cols(doc: dict) -> dict:
+    def _prospective_cols(doc: dict, gid: str | None = None) -> dict:
         cols: dict = {}
         if _date_of(doc):
             cols["date"] = "new"
@@ -366,6 +372,9 @@ async def sync(
         for name, value in _wanted_attributes(doc).items():
             if value is not None:
                 cols[name] = "new"
+        # before the media has its ID only the links every media gets are known
+        for name in _wanted_links(gid or "\0"):
+            cols[name] = "new"
         return cols
 
     paperless_codes: dict[str, list[int]] = {}
@@ -553,7 +562,7 @@ async def sync(
             }
             if date_obj := _date_of(doc):
                 media["date"] = date_obj
-            mirror_attributes(media, _wanted_attributes(doc))
+            mirror_attributes(media, {**_wanted_attributes(doc), **_wanted_links(gid)})
             try:
                 await gramps.create_media(media)
             except Exception as exc:  # noqa BLE001
@@ -571,7 +580,7 @@ async def sync(
             created = True
             yield SyncEvent(kind="item", entity="doc", action="created",
                             source_id=str(doc_id), gramps_id=gid, title=title,
-                            data={"path": gramps_path, "cols": _prospective_cols(doc)})
+                            data={"path": gramps_path, "cols": _prospective_cols(doc, gid)})
             try:
                 await gramps.store_checksum(media)
             except Exception as exc:  # noqa BLE001
@@ -631,15 +640,14 @@ async def sync(
                 yield SyncEvent(kind="item", entity="media", action="skipped", source_id=str(doc_id),
                                 gramps_id=gid, title=title, detail=notice)
             own_doc = [s for s in codes.sources_of(media) if s[0] == "paperless"] == [("paperless", str(doc_id))]
-            wanted = {**_wanted_attributes(doc), **(_local_attrs(doc_id) if own_doc else {})}
-            if wanted:
-                acols = attribute_changes(media, wanted)
-                if acols:
-                    mcols.update(acols)
-                    counts["attributes_updated"] += len(acols)
-                    if apply:
-                        mirror_attributes(media, wanted)
-                        media_dirty = True
+            wanted = {**_wanted_attributes(doc), **(_local_attrs(doc_id) if own_doc else {}), **_wanted_links(gid)}
+            acols = attribute_changes(media, wanted)
+            if acols:
+                mcols.update(acols)
+                counts["attributes_updated"] += len(acols)
+                if apply:
+                    mirror_attributes(media, wanted)
+                    media_dirty = True
             if not media.get("checksum"):
                 mcols["checksum"] = "missing"
                 if apply:

@@ -9,8 +9,7 @@
 | Add many photos without opening each one | Tag them `Sync/Gramps` in Immich → Sync everything |
 | Change a photo's details | Click row → edit → Save |
 | Keep several scans of one photo | Open it → Versions → Add version → Pick another Immich photo or upload a file |
-| Associate Immich Faces with Gramps people | Faces → choose an Immich person and a Gramps person → Link → then Sync faces |
-| Bring over faces changed in Immich | Sync faces |
+| Associate Immich Faces with Gramps people | Faces → choose an Immich person and a Gramps person → Link → then Sync everything |
 
 ### The editor
 
@@ -29,9 +28,9 @@ Photo versions are saved as an Immich stack. However, Gramps will only display t
 
 | Action | Result |
 | --- | --- |
-| Add version | The other photo joins the stack and takes this photo's tags, location and faces |
+| Add version | The other photo joins the stack and takes this photo's description, tags, location and faces, and its date when Gramps has one |
 | Make main | Gramps switches to that file and it takes the date in Immich |
-| Match to main | Copies the main image's tags, location and faces again |
+| Match to main | Copies the main image's description, tags, location, faces and Gramps date again |
 | Remove from versions | Takes it out of the stack and removes its sync and ID tags |
 
 ## Documents
@@ -67,5 +66,5 @@ To sync a deleted item again, tag it again in Paperless or add it again from Imm
 | In | What |
 | --- | --- |
 | Gramps | Media objects with the attributes `Object ID`, `Immich ID`, `Immich URL`, `Paperless ID`, `Paperless URL`, `Local URL`, `Source URL`, `Merged Gramps ID`, the mirrored Paperless fields and the ones named in `link_attributes`. `Transcription`, `Translation` and `Media Note` notes. Face boxes on people, and an `Immich Person ID` attribute on linked people. Photos in place galleries |
-| Immich | The `ID/<code>` tag, the description, the date, stacks, uploaded versions, a small link record on the photo, and tags, location and faces copied between versions. On Delete, the `Sync/Gramps` and `ID/` tags are removed |
+| Immich | The `ID/<code>` tag, the description, the date, stacks, uploaded versions, a small link record on the photo, and the date, description, tags, location and faces copied between versions. On Delete, the `Sync/Gramps` and `ID/` tags are removed |
 | Paperless | The Gramps ID, Gramps URL and Local URL fields, and the content and tags of transcribed documents. On Delete, the three fields are emptied and the sync tags removed |

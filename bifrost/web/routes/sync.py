@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl
 from fastapi import APIRouter, HTTPException, Request
 
 from ...core.clients import PaperlessError
-from ...modules import check, faces, ocr, sync_paperless
+from ...modules import check, ocr, sync_paperless
 from ..runs import record_run
 
 log = logging.getLogger("bifrost.sync")
@@ -58,15 +58,6 @@ async def sync_photos(request: Request) -> dict:
     if not accounts:
         raise HTTPException(503, "Immich is not configured")
     return await _everything(st, "sync.immich", check.photos(st.gramps, accounts, st.cfg))
-
-
-@router.post("/api/immich/faces")
-async def sync_faces(request: Request) -> dict:
-    st = _state(request)
-    accounts = getattr(st, "immich_accounts", [])
-    if not accounts:
-        raise HTTPException(503, "Immich is not configured")
-    return await _everything(st, "sync.faces", faces.apply_links(st.gramps, accounts, apply=True))
 
 
 async def _webhook_fields(request: Request) -> dict:

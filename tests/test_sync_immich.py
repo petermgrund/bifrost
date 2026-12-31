@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import replace
+from datetime import datetime, timezone
 
 import pytest
 
@@ -135,6 +136,8 @@ class FakeImmich:
             a.setdefault("exifInfo", {})["description"] = fields["description"]
         if "dateTimeOriginal" in fields:
             a["localDateTime"] = fields["dateTimeOriginal"]
+            a["fileCreatedAt"] = datetime.fromisoformat(fields["dateTimeOriginal"]).astimezone(
+                timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
         for key in ("latitude", "longitude"):
             if key in fields:
                 a.setdefault("exifInfo", {})[key] = fields[key]
@@ -525,6 +528,23 @@ class TestSyncAssetsScan:
         assert im.updated_assets == [("a1", {"description": "Gramps title"})]
         assert summary_of(events).data["descriptions_updated"] == 1
         assert actions(run_scan(im, gr), "would_update") == []
+
+    def test_the_versions_get_the_description_with_the_main(self):
+        self._mint("BBBBBB", "a1")
+        a = asset("a1", "img.jpg")
+        a["exifInfo"] = {"description": "Immich title"}
+        a["stack"] = {"id": "s1", "primaryAssetId": "a1"}
+        stacks = [{"id": "s1", "primaryAssetId": "a1", "assets": [{"id": "a1"}, {"id": "v1"}, {"id": "v2"}]}]
+        im = FakeImmich(assets={"a1": a, "v1": asset("v1", "edit.jpg"), "v2": asset("v2", "raw.tif")},
+                        stacks=stacks, tagged=set())
+        gr = FakeGramps({"BBBBBB": {"gramps_id": "BBBBBB", "handle": "h1",
+                                    "desc": "Gramps title", "path": "immich/img.jpg",
+                                    "attribute_list": [
+                                        {"type": "Immich ID", "value": "a1"},
+                                        {"type": "Object ID", "value": "BBBBBB"}]}})
+        events = run_scan(im, gr, apply=True)
+        assert im.updated_assets == [(aid, {"description": "Gramps title"}) for aid in ("a1", "v1", "v2")]
+        assert summary_of(events).data["descriptions_updated"] == 1
 
     def test_minted_media_carry_the_md5_of_their_file(self):
         im = FakeImmich(assets={"a1": asset("a1", "img1.jpg")}, tagged={"a1"})

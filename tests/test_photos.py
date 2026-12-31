@@ -619,13 +619,36 @@ class TestVersionFields:
         a["exifInfo"].update({"latitude": 45.5, "longitude": -92.9})
         b = tagged("b1", "ID/OLDONE", desc="raw scan", when="1924-01-01T12:00:00Z")
         got = photos.drift(photos.version_fields(a, CFG), photos.version_fields(b, CFG))
-        assert got == ["location", "tags (missing ID/ABC123, Sync/Gramps; extra ID/OLDONE)"]
+        assert got == ["date", "description", "location",
+                       "tags (missing ID/ABC123, Sync/Gramps; extra ID/OLDONE)"]
         assert photos.drift(photos.version_fields(a, CFG), photos.version_fields(a, CFG)) == []
 
-    def test_title_date_and_their_tags_are_not_compared(self):
+    def test_tags_bifrost_does_not_keep_are_not_compared(self):
         a = tagged("a1", "Sync/Gramps", "Date/Year", "Place/P0001", "Holiday/1923", desc="Farm")
-        b = tagged("b1", "Sync/Gramps", "Date/Month", "Family", desc="raw scan", when="1924-01-01T12:00:00Z")
+        b = tagged("b1", "Sync/Gramps", "Date/Month", "Family", desc="Farm")
         assert photos.drift(photos.version_fields(a, CFG), photos.version_fields(b, CFG)) == []
+
+    def test_the_same_moment_in_another_time_zone_is_not_drift(self):
+        a = tagged("a1", when="1923-06-15T12:00:00.000Z")
+        a["fileCreatedAt"] = "1923-06-15T18:00:00.000Z"
+        b = tagged("b1", when="1923-06-15T19:00:00.000Z")
+        b["fileCreatedAt"] = "1923-06-15T18:00:00.000Z"
+        assert photos.drift(photos.version_fields(a, CFG), photos.version_fields(b, CFG)) == []
+
+    def test_what_the_main_lacks_is_not_drift(self):
+        a = tagged("a1", when="")
+        b = tagged("b1", desc="raw scan", when="1924-01-01T12:00:00Z")
+        assert photos.drift(photos.version_fields(a, CFG), photos.version_fields(b, CFG)) == []
+
+    @pytest.mark.parametrize("local, created, want", [
+        ("2019-07-14T18:20:00.000Z", "2019-07-14T23:20:00.000Z", "2019-07-14T18:20:00-05:00"),
+        ("2021-05-20T15:44:42.000Z", "2021-05-20T13:44:42.000Z", "2021-05-20T15:44:42+02:00"),
+        ("1940-01-01T12:00:00.000Z", "1940-01-01T18:00:00.000Z", "1940-01-01T12:00:00-06:00"),
+        ("1948-12-25T17:00:00.000Z", "1948-12-25T17:00:00.000Z", "1948-12-25T17:00:00+00:00"),
+        ("1923-06-15T12:00:00Z", None, "1923-06-15T12:00:00+00:00"),
+    ])
+    def test_the_time_to_copy_keeps_the_local_time_and_its_offset(self, local, created, want):
+        assert photos.immich_time({"localDateTime": local, "fileCreatedAt": created}) == want
 
 
 class TestCopyFaces:
@@ -668,8 +691,9 @@ class TestVersions:
         im.metadata["a1"] = {"bifrost": {"gramps_id": "ABC123"}}
         rec = run(photos.add_version(FakeGramps(), [im], CFG, "a1", "n1"))
         assert im.created_stacks == [["a1", "n1"]]
-        assert im.updated_assets == [("n1", {"latitude": 45.5, "longitude": -92.9})]
-        assert n["exifInfo"]["description"] == "raw scan" and n["localDateTime"] == "2020-01-01T12:00:00Z"
+        assert im.updated_assets == [("n1", {
+            "description": "The farm, 1923", "latitude": 45.5, "longitude": -92.9})]
+        assert n["localDateTime"] == "2020-01-01T12:00:00Z"
         assert len(im.bulk_tagged) == 1 and im.bulk_tagged[0][1] == ["n1"]
         assert im.metadata["n1"]["bifrost"] == {"gramps_id": "ABC123"}
         assert im.faces_created == [("n1", "p-ed", 100, 100, 200, 200)]
@@ -685,8 +709,38 @@ class TestVersions:
         assert new_id == "u1" and im.uploads == [("rescan.tif", b"tif", "2026-09-22T10:00:00Z")]
         assert im.created_stacks == [["a1", "u1"]]
         assert [(m["asset_id"], m["drift"]) for m in rec["versions"]["members"]] == [("a1", []), ("u1", [])]
-        assert "description" not in im.assets["u1"]["exifInfo"]
+        assert im.assets["u1"]["exifInfo"]["description"] == "The farm, 1923"
+        assert im.assets["u1"]["localDateTime"] == "2026-09-22T10:00:00Z"
         assert sorted(t["value"] for t in im.assets["u1"]["tags"]) == ["ID/ABC123", "Sync/Date", "Sync/Gramps"]
+
+    def test_a_new_version_of_a_dated_photo_takes_its_date(self):
+        mint("ABC123", "a1")
+        gr = FakeGramps({"ABC123": media(date=gdate(15, 6, 1923))})
+        a = self._primary()
+        a["fileCreatedAt"] = "1923-06-15T18:00:00Z"
+        n = tagged("n1", desc="raw scan", when="2020-01-01T12:00:00Z")
+        n.update({"width": 1000, "height": 800, "ownerId": "me-1"})
+        im = VersionsImmich(assets={"a1": a, "n1": n})
+        rec = run(photos.add_version(gr, [im], CFG, "a1", "n1"))
+        assert n["localDateTime"] == "1923-06-15T12:00:00-06:00"
+        _new_id, rec = run(photos.upload_version(gr, [im], CFG, "a1", "rescan.tif",
+                                                 io.BytesIO(b"tif"), "2026-09-22T10:00:00Z"))
+        assert im.assets["u1"]["localDateTime"] == "1923-06-15T12:00:00-06:00"
+        assert [m["drift"] for m in rec["versions"]["members"]] == [[], [], []]
+
+    def test_an_undated_photo_leaves_its_versions_dates_alone(self):
+        mint("ABC123", "a1")
+        gr = FakeGramps({"ABC123": media()})
+        a = self._primary()
+        v = tagged("v1", "Sync/Gramps", "Sync/Date", "ID/ABC123", desc="old title", when="1905-08-20T09:00:00Z")
+        v["exifInfo"].update({"latitude": 45.5, "longitude": -92.9})
+        v.update({"width": 1000, "height": 800, "ownerId": "me-1"})
+        im = VersionsImmich(assets={"a1": a, "v1": v})
+        stacked(im, "a1", "v1")
+        assert load(gr, im, "a1")["versions"]["members"][1]["drift"] == ["description"]
+        rec = run(photos.match_member(gr, [im], CFG, "a1", "v1"))
+        assert rec["versions"]["members"][1]["drift"] == []
+        assert v["exifInfo"]["description"] == "The farm, 1923" and v["localDateTime"] == "1905-08-20T09:00:00Z"
 
     def test_an_upload_is_named_edited_and_the_photo_original(self):
         im = VersionsImmich(assets={"a1": self._primary()})
@@ -738,10 +792,11 @@ class TestVersions:
         im = VersionsImmich(assets={"a1": a, "v1": v})
         stacked(im, "a1", "v1")
         rec = load(FakeGramps(), im, "a1")
-        assert rec["versions"]["members"][1]["drift"] == ["location", "tags (missing ID/ABC123, Sync/Date)"]
+        assert rec["versions"]["members"][1]["drift"] == [
+            "description", "location", "tags (missing ID/ABC123, Sync/Date)"]
         rec = run(photos.match_member(FakeGramps(), [im], CFG, "a1", "v1"))
         assert rec["versions"]["members"][1]["drift"] == []
-        assert im.untagged_assets == [] and v["exifInfo"]["description"] == "old title"
+        assert im.untagged_assets == [] and v["exifInfo"]["description"] == "The farm, 1923"
 
     def test_remove_unstacks_and_strips_identity_tags(self):
         a = self._primary()
@@ -797,7 +852,20 @@ class TestVersions:
         gr = FakeGramps({"ABC123": media(date=gdate(0, 0, 1940, modifier=3))})
         run(photos.promote([im], CFG, gr, "a1", "v1", redraw_faces=False))
         assert ("v1", {"dateTimeOriginal": "1940-01-01T12:00:00-06:00"}) in im.updated_assets
-        assert a["localDateTime"] == "1923-06-15T12:00:00Z"
+        assert a["localDateTime"][:19] == v["localDateTime"][:19] == "1940-01-01T12:00:00"
+
+    def test_promote_on_the_gramps_day_keeps_the_time_the_photo_has(self):
+        mint("ABC123", "a1")
+        a = self._primary()
+        a["localDateTime"] = "1940-01-01T09:30:00Z"
+        v = tagged("v1", desc="edit", when="2026-12-27T09:00:00Z")
+        v.update({"width": 1000, "height": 800, "ownerId": "me-1"})
+        im = VersionsImmich(assets={"a1": a, "v1": v})
+        stacked(im, "a1", "v1")
+        gr = FakeGramps({"ABC123": media(date=gdate(0, 0, 1940, modifier=3))})
+        run(photos.promote([im], CFG, gr, "a1", "v1", redraw_faces=False))
+        assert [f["dateTimeOriginal"] for _aid, f in im.updated_assets] == ["1940-01-01T09:30:00+00:00"]
+        assert a["localDateTime"] == "1940-01-01T09:30:00Z"
 
     def test_suggestions_from_duplicates_and_the_id_tag(self):
         mint("ABC123", "a1")
@@ -984,8 +1052,8 @@ class TestLinks:
         assert call("GET", "/photos/api/photo/a1/pending").json() == {"changes": []}
 
 
-class TestVersionsStayTheirOwn:
-    def test_save_leaves_the_versions_title_and_date_alone(self):
+class TestVersionsFollowTheMain:
+    def test_save_gives_the_versions_the_title_and_date(self):
         mint("ABC123", "a1")
         a = tagged("a1", "Sync/Gramps", "ID/ABC123", desc="old")
         a.update({"width": 100, "height": 80, "ownerId": "me-1"})
@@ -997,7 +1065,8 @@ class TestVersionsStayTheirOwn:
         save(gr, im, "a1", {"title": "new title", "date": {"value": "1923"}, "change": 100})
         assert gr.media["ABC123"]["desc"] == "new title"
         assert a["exifInfo"]["description"] == "new title"
-        assert v["exifInfo"]["description"] == "raw scan" and v["localDateTime"] == "2020-01-01T12:00:00Z"
+        assert v["exifInfo"]["description"] == "new title"
+        assert a["localDateTime"] == "1923-01-01T12:00:00-06:00" and v["localDateTime"][:19] == "1923-01-01T12:00:00"
         assert sorted(t["value"] for t in v["tags"]) == ["ID/ABC123", "Sync/Gramps"]
         rec = load(gr, im, "a1")
         assert rec["versions"]["members"][1]["drift"] == []
@@ -1021,7 +1090,7 @@ class TestSyncedVersionLeads:
         assert rec["asset_id"] == "s1" and rec["gramps"]["gramps_id"] == "ABC123"
         assert [(m["asset_id"], m["is_primary"], m["drift"]) for m in rec["versions"]["members"]] == [
             ("s1", True, []), ("u1", False, [])]
-        assert unsynced["exifInfo"]["description"] == "unsynced title"
+        assert unsynced["exifInfo"]["description"] == "synced title"
         assert sorted(t["value"] for t in unsynced["tags"]) == ["ID/ABC123", "Sync/Date", "Sync/Gramps"]
         assert rec["title"] == "synced title"
 

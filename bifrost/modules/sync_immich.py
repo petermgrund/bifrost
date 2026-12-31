@@ -625,6 +625,13 @@ async def linked_gramps_id(accounts: list[ImmichClient], asset: dict) -> str | N
     return record.get("gramps_id") or None
 
 
+async def version_ids(client: ImmichClient, asset: dict) -> list[str]:
+    stack_id = (asset.get("stack") or {}).get("id")
+    if not stack_id:
+        return []
+    return [m["id"] for m in (await client.get_stack(stack_id)).get("assets") or [] if m["id"] != asset["id"]]
+
+
 async def release_asset(accounts: list[ImmichClient], cfg: SyncImmichConfig, asset_id: str) -> None:
     try:
         asset = await _merged_one(accounts, asset_id)
@@ -896,6 +903,8 @@ async def update_synced(
         client, _probe_error = await owner_client(accounts, asset)
         try:
             await client.update_asset(asset_id, description=wanted)
+            for member_id in await version_ids(client, asset):
+                await client.update_asset(member_id, description=wanted)
             counts["descriptions_updated"] += 1
             landed.update(desc_cols)
         except ImmichError as exc:
